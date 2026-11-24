@@ -1,0 +1,3 @@
+[build]
+# Shared build output for every repo in the os/ folder (see ../meta).
+target-dir = "../target/kirin"

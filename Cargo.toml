@@ -1,0 +1,11 @@
+[workspace]
+members = ["lang", "cli"]
+resolver = "3"
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false

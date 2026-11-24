@@ -1,0 +1,602 @@
+//! The evaluator.
+//!
+//! Names resolve through scopes: block scopes inside the global one.
+//! Closures capture the non-global names visible where they're made (by
+//! value) and see globals live, so top-level functions can call themselves.
+//!
+//! A command call `name args` runs, in order: a closure bound to `name`, a
+//! built-in (`where`, `each`, ...), or a host command (everything that
+//! touches the system: `list`, protocol methods). Short forms (`lt`) expand
+//! first (design §11.2).
+
+use crate::ast::*;
+use crate::short;
+use crate::value::{ClosureValue, Value};
+use crate::{Error, Span};
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+
+/// Where to move (`> path`, `<<<`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Navigation<'a> {
+    Into(&'a str),
+    Up(u32),
+}
+
+/// Everything outside the language: the system's commands and the current
+/// directory.
+pub trait Host {
+    /// Run command `name` (short forms already expanded) with the
+    /// pipeline's `input`. `None` if there's no such command.
+    fn command(&mut self, name: &str, input: Value, args: Vec<Value>, flags: &[String]) -> Option<core::result::Result<Value, String>>;
+
+    fn navigate(&mut self, to: Navigation) -> core::result::Result<(), String>;
+
+    /// Whether `name` is one of the host's commands (for error hints).
+    fn is_command(&self, name: &str) -> bool {
+        let _ = name;
+        false
+    }
+}
+
+struct Binding {
+    value: Value,
+    mutable: bool,
+    ty: Option<TypeExpr>,
+}
+
+type Scope = Vec<(String, Binding)>;
+
+type Result<T> = core::result::Result<T, Error>;
+
+pub struct Interpreter<H: Host> {
+    pub host: H,
+    /// `scopes[0]` is the global scope.
+    scopes: Vec<Scope>,
+}
+
+const BUILTINS: &[&str] = &["where", "sort-by", "each", "first", "last", "length", "reverse", "fail"];
+
+impl<H: Host> Interpreter<H> {
+    pub fn new(host: H) -> Self {
+        Interpreter { host, scopes: vec![Vec::new()] }
+    }
+
+    /// Parse and run `src`; the value of the last statement.
+    pub fn run(&mut self, src: &str) -> Result<Value> {
+        let program = crate::parser::parse(src)?;
+        let mut last = Value::Nothing;
+        for stmt in &program {
+            last = self.stmt(stmt)?;
+        }
+        Ok(last)
+    }
+
+    /// A global's value.
+    pub fn global(&self, name: &str) -> Option<&Value> {
+        self.scopes[0].iter().rev().find(|(n, _)| n == name).map(|(_, b)| &b.value)
+    }
+
+    // -----------------------------------------------------------------
+    // Names
+
+    fn lookup(&self, name: &str) -> Option<&Binding> {
+        self.scopes.iter().rev().flat_map(|s| s.iter().rev()).find(|(n, _)| n == name).map(|(_, b)| b)
+    }
+
+    fn lookup_mut(&mut self, name: &str) -> Option<&mut Binding> {
+        self.scopes.iter_mut().rev().flat_map(|s| s.iter_mut().rev()).find(|(n, _)| n == name).map(|(_, b)| b)
+    }
+
+    fn declare(&mut self, name: &str, binding: Binding, span: &Span) -> Result<()> {
+        let scope = self.scopes.last_mut().expect("there is always a global scope");
+        if scope.iter().any(|(n, _)| n == name) {
+            return Err(Error::new(format!("`{name}` is already declared here; assign with `{name} = ...` if it's mutable"), span.clone()));
+        }
+        scope.push((name.to_string(), binding));
+        Ok(())
+    }
+
+    fn scoped<T>(&mut self, scope: Scope, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.scopes.push(scope);
+        let result = f(self);
+        self.scopes.pop();
+        result
+    }
+
+    // -----------------------------------------------------------------
+    // Statements
+
+    fn stmt(&mut self, stmt: &Stmt) -> Result<Value> {
+        match stmt {
+            Stmt::Decl { name, ty, mutable, value, span } => {
+                let mut v = self.expr(value)?;
+                if let Some(ty) = ty {
+                    v = self.check(v, ty).map_err(|m| Error::new(format!("`{name}`: {m}"), span.clone()))?;
+                }
+                self.declare(name, Binding { value: v, mutable: *mutable, ty: ty.clone() }, span)?;
+                Ok(Value::Nothing)
+            }
+            Stmt::Assign { name, value, span } => {
+                let v = self.expr(value)?;
+                let Some(binding) = self.lookup(name) else {
+                    return Err(Error::new(format!("`{name}` isn't declared; declare it with `{name} := ...`"), span.clone()));
+                };
+                if !binding.mutable {
+                    return Err(Error::new(format!("`{name}` is a constant (declared with `::` or `: T :`)"), span.clone()));
+                }
+                let v = match binding.ty.clone() {
+                    Some(ty) => self.check(v, &ty).map_err(|m| Error::new(format!("`{name}`: {m}"), span.clone()))?,
+                    None => v,
+                };
+                self.lookup_mut(name).expect("found above").value = v;
+                Ok(Value::Nothing)
+            }
+            Stmt::Nav { to, span } => {
+                let result = match to {
+                    Nav::Up(n) => self.host.navigate(Navigation::Up(*n)),
+                    Nav::Into(e) => match self.expr(e)? {
+                        Value::Path(p) | Value::Str(p) => self.host.navigate(Navigation::Into(&p)),
+                        v => return Err(Error::new(format!("`>` needs a path, got a {}", v.kind()), span.clone())),
+                    },
+                };
+                result.map_err(|m| Error::new(m, span.clone()))?;
+                Ok(Value::Nothing)
+            }
+            Stmt::Pipeline(p) => self.pipeline(p),
+        }
+    }
+
+    fn pipeline(&mut self, p: &Pipeline) -> Result<Value> {
+        let mut value = match &p.head {
+            Stage::Expr(e) => self.expr(e)?,
+            Stage::Call(c) => self.call(c, Value::Nothing)?,
+        };
+        for c in &p.rest {
+            value = self.call(c, value)?;
+        }
+        Ok(value)
+    }
+
+    fn block(&mut self, body: &Block) -> Result<Value> {
+        self.scoped(Vec::new(), |me| {
+            let mut last = Value::Nothing;
+            for s in body {
+                last = me.stmt(s)?;
+            }
+            Ok(last)
+        })
+    }
+
+    // -----------------------------------------------------------------
+    // Calls
+
+    fn call(&mut self, c: &Call, input: Value) -> Result<Value> {
+        let err = |m: String| Error::new(m, c.span.clone());
+        if !c.name.contains(':') {
+            if let Some(binding) = self.lookup(&c.name) {
+                let value = binding.value.clone();
+                return match value {
+                    Value::Closure(closure) => {
+                        let mut args = Vec::new();
+                        if !matches!(input, Value::Nothing) {
+                            args.push(input);
+                        }
+                        for a in &c.args {
+                            args.push(self.expr(a)?);
+                        }
+                        self.call_closure(&closure, args, &c.span)
+                    }
+                    v if c.args.is_empty() && c.flags.is_empty() && matches!(input, Value::Nothing) => Ok(v),
+                    v => Err(err(format!("`{}` is a {}, not a command", c.name, v.kind()))),
+                };
+            }
+        }
+        let expanded = short::expand(&c.name);
+        let name = expanded.as_deref().unwrap_or(&c.name);
+        if BUILTINS.contains(&name) {
+            return self.builtin(name, c, input);
+        }
+        let mut args = Vec::with_capacity(c.args.len());
+        for a in &c.args {
+            args.push(self.expr(a)?);
+        }
+        match self.host.command(name, input, args, &c.flags) {
+            Some(result) => result.map_err(err),
+            None => Err(err(format!("unknown command `{}`", c.name))),
+        }
+    }
+
+    pub fn call_closure(&mut self, closure: &Rc<ClosureValue>, args: Vec<Value>, span: &Span) -> Result<Value> {
+        let code = &closure.code;
+        if args.len() != code.params.len() {
+            return Err(Error::new(format!("expected {} arguments, got {}", code.params.len(), args.len()), span.clone()));
+        }
+        let mut frame = Vec::new();
+        for (p, a) in code.params.iter().zip(args) {
+            let a = match &p.ty {
+                Some(ty) => self.check(a, ty).map_err(|m| Error::new(format!("argument `{}`: {m}", p.name), span.clone()))?,
+                None => a,
+            };
+            frame.push((p.name.clone(), Binding { value: a, mutable: false, ty: p.ty.clone() }));
+        }
+        let captured: Scope =
+            closure.captured.iter().map(|(n, v)| (n.clone(), Binding { value: v.clone(), mutable: false, ty: None })).collect();
+        // Run with globals, the captured names and the parameters only.
+        let saved = self.scopes.split_off(1);
+        self.scopes.push(captured);
+        let result = self.scoped(frame, |me| me.block(&code.body));
+        self.scopes.truncate(1);
+        self.scopes.extend(saved);
+        let value = result?;
+        match &code.ret {
+            Some(ty) => self.check(value, ty).map_err(|m| Error::new(format!("return value: {m}"), span.clone())),
+            None => Ok(value),
+        }
+    }
+
+    /// Evaluate `e` with a row's fields in scope (and the row as `it`).
+    fn in_row(&mut self, row: &Value, e: &Expr) -> Result<Value> {
+        let mut scope: Scope = vec![("it".into(), Binding { value: row.clone(), mutable: false, ty: None })];
+        if let Value::Record(fields) = row {
+            for (k, v) in fields {
+                scope.push((k.clone(), Binding { value: v.clone(), mutable: false, ty: None }));
+            }
+        }
+        self.scoped(scope, |me| me.expr(e))
+    }
+
+    fn builtin(&mut self, name: &str, c: &Call, input: Value) -> Result<Value> {
+        let err = |m: String| Error::new(m, c.span.clone());
+        let known_flags: &[&str] = if name == "sort-by" { &["reverse"] } else { &[] };
+        if let Some(f) = c.flags.iter().find(|f| !known_flags.contains(&f.as_str())) {
+            return Err(err(format!("`{name}` has no flag `--{f}`")));
+        }
+        let arg = |i: usize| c.args.get(i);
+        let list = |input: Value| match input {
+            Value::List(items) => Ok(items),
+            v => Err(err(format!("`{name}` works on a list, got a {}", v.kind()))),
+        };
+        match name {
+            "where" => {
+                let cond = arg(0).ok_or_else(|| err("`where` needs a condition: `where size > 1MB`".into()))?;
+                let mut out = Vec::new();
+                for row in list(input)? {
+                    match self.in_row(&row, cond)? {
+                        Value::Bool(true) => out.push(row),
+                        Value::Bool(false) => {}
+                        v => return Err(Error::new(format!("a condition must be a bool, got a {}", v.kind()), cond.span.clone())),
+                    }
+                }
+                Ok(Value::List(out))
+            }
+            "sort-by" => {
+                let key = arg(0).ok_or_else(|| err("`sort-by` needs a key: `sort-by size`".into()))?;
+                let mut keyed = Vec::new();
+                for row in list(input)? {
+                    keyed.push((self.in_row(&row, key)?, row));
+                }
+                let mut failure = None;
+                keyed.sort_by(|(a, _), (b, _)| {
+                    a.compare(b).unwrap_or_else(|| {
+                        failure.get_or_insert_with(|| format!("can't order a {} against a {}", a.kind(), b.kind()));
+                        Ordering::Equal
+                    })
+                });
+                if let Some(m) = failure {
+                    return Err(err(m));
+                }
+                let mut rows: Vec<Value> = keyed.into_iter().map(|(_, r)| r).collect();
+                if c.flags.iter().any(|f| f == "reverse") {
+                    rows.reverse();
+                }
+                Ok(Value::List(rows))
+            }
+            "each" => {
+                let f = match arg(0).map(|a| self.expr(a)).transpose()? {
+                    Some(Value::Closure(f)) => f,
+                    _ => return Err(err("`each` needs a closure: `each { |x| x.name }`".into())),
+                };
+                let mut out = Vec::new();
+                for row in list(input)? {
+                    out.push(self.call_closure(&f, vec![row], &c.span)?);
+                }
+                Ok(Value::List(out))
+            }
+            "first" | "last" => {
+                let mut items = list(input)?;
+                if name == "last" {
+                    items.reverse();
+                }
+                match arg(0).map(|a| self.expr(a)).transpose()? {
+                    None => items.into_iter().next().ok_or_else(|| err(format!("`{name}` of an empty list"))),
+                    Some(Value::Int(n)) if n >= 0 => {
+                        let mut taken: Vec<Value> = items.into_iter().take(n as usize).collect();
+                        if name == "last" {
+                            taken.reverse();
+                        }
+                        Ok(Value::List(taken))
+                    }
+                    Some(v) => Err(err(format!("`{name}` takes a count, got a {}", v.kind()))),
+                }
+            }
+            "length" => match input {
+                Value::List(items) => Ok(Value::Int(items.len() as i64)),
+                Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
+                Value::Record(fields) => Ok(Value::Int(fields.len() as i64)),
+                v => Err(err(format!("a {} has no length", v.kind()))),
+            },
+            "reverse" => {
+                let mut items = list(input)?;
+                items.reverse();
+                Ok(Value::List(items))
+            }
+            "fail" => match arg(0).map(|a| self.expr(a)).transpose()? {
+                Some(Value::Str(m)) => Err(err(m)),
+                Some(v) => Err(err(format!("{v}"))),
+                None => Err(err("failed".into())),
+            },
+            _ => unreachable!("BUILTINS lists every built-in"),
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Expressions
+
+    pub fn expr(&mut self, e: &Expr) -> Result<Value> {
+        let err = |m: String| Error::new(m, e.span.clone());
+        Ok(match &e.kind {
+            ExprKind::Nothing => Value::Nothing,
+            ExprKind::Bool(b) => Value::Bool(*b),
+            ExprKind::Int(i) => Value::Int(*i),
+            ExprKind::Float(x) => Value::Float(*x),
+            ExprKind::Size(b) => Value::Size(*b),
+            ExprKind::Duration(d) => Value::Duration(*d),
+            ExprKind::Str(s) => Value::Str(s.clone()),
+            ExprKind::Path(p) => Value::Path(p.clone()),
+            ExprKind::Case(c) => Value::Case(c.clone()),
+            ExprKind::Name(n) => match self.lookup(n) {
+                Some(b) => b.value.clone(),
+                None if short::expand(n).is_some() || BUILTINS.contains(&n.as_str()) || self.host.is_command(n) => {
+                    return Err(err(format!("`{n}` is a command; to use its result here, wrap it: `({n} ...)`")));
+                }
+                None => return Err(err(format!("unknown name `{n}`; a string needs quotes (\"{n}\"), a path a slash (./{n})"))),
+            },
+            ExprKind::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for i in items {
+                    out.push(self.expr(i)?);
+                }
+                Value::List(out)
+            }
+            ExprKind::Record(fields) => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (k, v) in fields {
+                    out.push((k.clone(), self.expr(v)?));
+                }
+                Value::Record(out)
+            }
+            ExprKind::Variant(name, payload) => {
+                let payload = match payload {
+                    Some(p) => Some(Box::new(self.expr(p)?)),
+                    None => None,
+                };
+                match name.as_str() {
+                    "none" => Value::Option(None),
+                    "some" => Value::Option(payload),
+                    "ok" => Value::Result(Ok(payload)),
+                    _ => Value::Result(Err(payload)),
+                }
+            }
+            ExprKind::Field(base, field) => {
+                let base = self.expr(base)?;
+                field_of(&base, field).map_err(err)?
+            }
+            ExprKind::Unary(op, operand) => {
+                let v = self.expr(operand)?;
+                match (op, v) {
+                    (UnOp::Neg, Value::Int(i)) => Value::Int(i.checked_neg().ok_or_else(|| err("overflow".into()))?),
+                    (UnOp::Neg, Value::Float(x)) => Value::Float(-x),
+                    (UnOp::Neg, Value::Duration(d)) => Value::Duration(-d),
+                    (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
+                    (op, v) => return Err(err(format!("can't apply `{}` to a {}", if *op == UnOp::Neg { "-" } else { "not" }, v.kind()))),
+                }
+            }
+            ExprKind::Binary(op, a, b) => {
+                // `and`/`or` evaluate their right side only when needed.
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    let truth = |me: &mut Self, x: &Expr| match me.expr(x)? {
+                        Value::Bool(v) => Ok(v),
+                        v => Err(Error::new(format!("`and`/`or` need bools, got a {}", v.kind()), x.span.clone())),
+                    };
+                    let left = truth(self, a)?;
+                    return Ok(Value::Bool(match op {
+                        BinOp::And => left && truth(self, b)?,
+                        _ => left || truth(self, b)?,
+                    }));
+                }
+                let (a, b) = (self.expr(a)?, self.expr(b)?);
+                binary(*op, a, b).map_err(err)?
+            }
+            ExprKind::If { cond, then, otherwise } => match self.expr(cond)? {
+                Value::Bool(true) => self.block(then)?,
+                Value::Bool(false) => match otherwise {
+                    Some(e) => self.expr(e)?,
+                    None => Value::Nothing,
+                },
+                v => return Err(Error::new(format!("`if` needs a bool, got a {}", v.kind()), cond.span.clone())),
+            },
+            ExprKind::Block(body) => self.block(body)?,
+            ExprKind::Closure(code) => {
+                // Capture every non-global name visible here, innermost last.
+                let captured = self.scopes[1..].iter().flat_map(|s| s.iter()).map(|(n, b)| (n.clone(), b.value.clone())).collect();
+                Value::Closure(Rc::new(ClosureValue { code: code.clone(), captured }))
+            }
+            ExprKind::Pipeline(p) => self.pipeline(p)?,
+            ExprKind::Type(t) => Value::Type(Rc::new(t.clone())),
+        })
+    }
+
+    // -----------------------------------------------------------------
+    // Types
+
+    /// Check `v` against `ty`, converting where that's lossless (an int
+    /// where a float is expected, record fields into declared order).
+    pub fn check(&self, v: Value, ty: &TypeExpr) -> core::result::Result<Value, String> {
+        let mismatch = |v: &Value| format!("expected {ty}, got {v} ({})", v.kind());
+        let int_range = |v: Value, min: i128, max: i128| match v {
+            Value::Int(i) if (min..=max).contains(&(i as i128)) => Ok(Value::Int(i)),
+            Value::Int(i) => Err(format!("{i} doesn't fit in {ty}")),
+            v => Err(mismatch(&v)),
+        };
+        match ty {
+            TypeExpr::Name(n) => match n.as_str() {
+                "any" => Ok(v),
+                "u8" => int_range(v, 0, u8::MAX as i128),
+                "u16" => int_range(v, 0, u16::MAX as i128),
+                "u32" => int_range(v, 0, u32::MAX as i128),
+                "u64" => int_range(v, 0, i64::MAX as i128),
+                "s8" => int_range(v, i8::MIN as i128, i8::MAX as i128),
+                "s16" => int_range(v, i16::MIN as i128, i16::MAX as i128),
+                "s32" => int_range(v, i32::MIN as i128, i32::MAX as i128),
+                "s64" | "int" => int_range(v, i64::MIN as i128, i64::MAX as i128),
+                "f32" | "f64" | "float" => match v {
+                    Value::Float(x) => Ok(Value::Float(x)),
+                    Value::Int(i) => Ok(Value::Float(i as f64)),
+                    v => Err(mismatch(&v)),
+                },
+                other => {
+                    let ok = match (other, &v) {
+                        ("bool", Value::Bool(_)) => true,
+                        ("string", Value::Str(_)) => true,
+                        ("path", Value::Path(_)) => true,
+                        ("size", Value::Size(_)) => true,
+                        ("duration", Value::Duration(_)) => true,
+                        ("nothing", Value::Nothing) => true,
+                        ("closure" | "fn", Value::Closure(_)) => true,
+                        ("type", Value::Type(_)) => true,
+                        ("bool" | "string" | "path" | "size" | "duration" | "nothing" | "closure" | "fn" | "type", _) => false,
+                        _ => {
+                            // A declared type: `Entry :: record { ... }`.
+                            return match self.lookup(other).map(|b| &b.value) {
+                                Some(Value::Type(t)) => {
+                                    let t = (**t).clone();
+                                    self.check(v, &t)
+                                }
+                                _ => Err(format!("unknown type `{other}`")),
+                            };
+                        }
+                    };
+                    if ok { Ok(v) } else { Err(mismatch(&v)) }
+                }
+            },
+            TypeExpr::Generic(n, args) => match (n.as_str(), args.as_slice(), v) {
+                ("list", [t], Value::List(items)) => {
+                    items.into_iter().map(|i| self.check(i, t)).collect::<core::result::Result<_, _>>().map(Value::List)
+                }
+                ("option", [_], Value::Option(None)) => Ok(Value::Option(None)),
+                ("option", [t], Value::Option(Some(inner))) => Ok(Value::Option(Some(Box::new(self.check(*inner, t)?)))),
+                ("list" | "option", [_], v) => Err(mismatch(&v)),
+                (_, _, _) => Err(format!("unknown type `{ty}`")),
+            },
+            TypeExpr::Record(fields) => match v {
+                Value::Record(mut given) => {
+                    let mut out = Vec::with_capacity(fields.len());
+                    for (name, t) in fields {
+                        let Some(i) = given.iter().position(|(k, _)| k == name) else { return Err(format!("missing field `{name}` of {ty}")) };
+                        let (k, value) = given.remove(i);
+                        out.push((k, self.check(value, t)?));
+                    }
+                    if let Some((extra, _)) = given.first() {
+                        return Err(format!("{ty} has no field `{extra}`"));
+                    }
+                    Ok(Value::Record(out))
+                }
+                v => Err(mismatch(&v)),
+            },
+        }
+    }
+}
+
+/// `base.field`; on a list of records, the column.
+fn field_of(base: &Value, field: &str) -> core::result::Result<Value, String> {
+    match base {
+        Value::Record(_) => base.field(field).cloned().ok_or_else(|| format!("no field `{field}` in {base}")),
+        Value::List(rows) => rows.iter().map(|r| field_of(r, field)).collect::<core::result::Result<_, _>>().map(Value::List),
+        v => Err(format!("a {} has no fields", v.kind())),
+    }
+}
+
+fn binary(op: BinOp, a: Value, b: Value) -> core::result::Result<Value, String> {
+    use Value::*;
+    let overflow = || "arithmetic overflow".to_string();
+    let symbol = match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Rem => "%",
+        BinOp::Eq => "==",
+        BinOp::Ne => "!=",
+        BinOp::Lt => "<",
+        BinOp::Le => "<=",
+        BinOp::Gt => ">",
+        BinOp::Ge => ">=",
+        BinOp::And => "and",
+        BinOp::Or => "or",
+    };
+    let cant = |a: &Value, b: &Value| format!("can't apply `{symbol}` to a {} and a {}", a.kind(), b.kind());
+    match op {
+        BinOp::Eq => return Ok(Bool(a == b)),
+        BinOp::Ne => return Ok(Bool(a != b)),
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            let order = a.compare(&b).ok_or_else(|| cant(&a, &b))?;
+            return Ok(Bool(match op {
+                BinOp::Lt => order == Ordering::Less,
+                BinOp::Le => order != Ordering::Greater,
+                BinOp::Gt => order == Ordering::Greater,
+                _ => order != Ordering::Less,
+            }));
+        }
+        _ => {}
+    }
+    let float = |x: &Value| match x {
+        Int(i) => Some(*i as f64),
+        Float(f) => Some(*f),
+        _ => None,
+    };
+    Ok(match (op, &a, &b) {
+        (BinOp::Add, Int(x), Int(y)) => Int(x.checked_add(*y).ok_or_else(overflow)?),
+        (BinOp::Sub, Int(x), Int(y)) => Int(x.checked_sub(*y).ok_or_else(overflow)?),
+        (BinOp::Mul, Int(x), Int(y)) => Int(x.checked_mul(*y).ok_or_else(overflow)?),
+        (BinOp::Div | BinOp::Rem, Int(_), Int(0)) => return Err("division by zero".into()),
+        (BinOp::Div, Int(x), Int(y)) => Int(x.checked_div(*y).ok_or_else(overflow)?),
+        (BinOp::Rem, Int(x), Int(y)) => Int(x.checked_rem(*y).ok_or_else(overflow)?),
+        (_, Int(_) | Float(_), Int(_) | Float(_)) => {
+            let (x, y) = (float(&a).expect("number"), float(&b).expect("number"));
+            Float(match op {
+                BinOp::Add => x + y,
+                BinOp::Sub => x - y,
+                BinOp::Mul => x * y,
+                BinOp::Div => x / y,
+                _ => x % y,
+            })
+        }
+        (BinOp::Add, Size(x), Size(y)) => Size(x.checked_add(*y).ok_or_else(overflow)?),
+        (BinOp::Sub, Size(x), Size(y)) => Size(x.checked_sub(*y).ok_or_else(|| "size went below zero".to_string())?),
+        (BinOp::Mul, Size(x), Int(n)) | (BinOp::Mul, Int(n), Size(x)) if *n >= 0 => Size(x.checked_mul(*n as u64).ok_or_else(overflow)?),
+        (BinOp::Div, Size(x), Int(n)) if *n > 0 => Size(x / *n as u64),
+        (BinOp::Add, Duration(x), Duration(y)) => Duration(x.checked_add(*y).ok_or_else(overflow)?),
+        (BinOp::Sub, Duration(x), Duration(y)) => Duration(x.checked_sub(*y).ok_or_else(overflow)?),
+        (BinOp::Mul, Duration(x), Int(n)) | (BinOp::Mul, Int(n), Duration(x)) => Duration(x.checked_mul(*n).ok_or_else(overflow)?),
+        (BinOp::Div, Duration(x), Int(n)) if *n != 0 => Duration(x / n),
+        (BinOp::Add, Str(x), Str(y)) => Str(format!("{x}{y}")),
+        (BinOp::Add, List(x), List(y)) => List(x.iter().chain(y).cloned().collect()),
+        _ => return Err(cant(&a, &b)),
+    })
+}

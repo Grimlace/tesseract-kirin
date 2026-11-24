@@ -1,0 +1,13 @@
+[package]
+name = "kirin-cli"
+version = "0.0.0"
+edition = "2024"
+description = "A host REPL for trying Kirin on Linux, over the host's files."
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "kirin"
+path = "src/main.rs"
+
+[dependencies]
+kirin = { path = "../lang" }
