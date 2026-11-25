@@ -8,7 +8,14 @@
 //! - `here`: the current directory;
 //! - `find:text "pattern" [dir]`, `find:file "pattern" [dir]`,
 //!   `find:all "pattern" [dir]` (`fd:...`);
-//! - `> path`, `<`, `<<<` to move around; Ctrl-D to leave.
+//! - `> path`, `<`, `<<<` to move around; Ctrl-D to leave;
+//! - `load "file.kirin"`: another file's value (package files use it);
+//! - packages (`kirin-pkg`, the store in `$KIRIN_STORE` or
+//!   `~/.local/share/kirin`): `pkg:plan p`, `pkg:build p` (or
+//!   `p | pkg:build`), `pkg:install p`, `pkg:uninstall "name"`,
+//!   `pkg:installed`, `pkg:generations`, `pkg:rollback`, `pkg:store`,
+//!   `pkg:gc`. Installing goes to the profile `default`, or `--profile`
+//!   … as the second argument: `pkg:install p "os"`.
 //!
 //! Run a file instead of the prompt with `kirin script.kirin`.
 
@@ -20,6 +27,23 @@ use std::time::SystemTime;
 struct HostFs {
     cwd: PathBuf,
     home: PathBuf,
+    /// Where packages' relative `path` sources are: the script's folder,
+    /// or the folder the prompt started in.
+    base: PathBuf,
+}
+
+const PKG_COMMANDS: &[&str] = &["pkg:plan", "pkg:build", "pkg:install", "pkg:uninstall", "pkg:installed", "pkg:generations", "pkg:rollback", "pkg:store", "pkg:gc"];
+
+fn say(line: &str) {
+    eprintln!("{line}");
+}
+
+fn store() -> Result<kirin_pkg::Store, String> {
+    kirin_pkg::Store::open(kirin_pkg::Store::default_root())
+}
+
+fn installed_rows(list: &[kirin_pkg::store::Installed]) -> Value {
+    Value::List(list.iter().map(|i| Value::Record(vec![("name".into(), Value::Str(i.name.clone())), ("store".into(), Value::Str(i.store_name.clone()))])).collect())
 }
 
 impl HostFs {
@@ -137,8 +161,112 @@ impl HostFs {
     }
 }
 
+impl HostFs {
+    /// `load "file.kirin"`: the value of another file (its last line),
+    /// evaluated on its own, with paths in it relative to it. How package
+    /// files use each other.
+    fn load(&self, args: &[Value]) -> Result<Value, String> {
+        let Some(Value::Str(p) | Value::Path(p)) = args.first() else { return Err("`load` needs a file: load \"wasi-sdk.kirin\"".into()) };
+        let path = if Path::new(p).is_absolute() { PathBuf::from(p) } else { self.base.join(p) };
+        let src = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let base = path.parent().map(Path::to_path_buf).unwrap_or_else(|| self.base.clone());
+        let mut k = Interpreter::new(HostFs { cwd: self.cwd.clone(), home: self.home.clone(), base });
+        k.run(&src).map_err(|e| format!("in {}:\n{}", path.display(), e.render(&src)))
+    }
+
+    /// A `pkg:` command.
+    fn package(&self, name: &str, input: Value, args: &[Value]) -> Result<Value, String> {
+        // The package: piped in, or the first argument.
+        let (value, rest) = match input {
+            Value::Nothing => (args.first().cloned(), args.get(1..).unwrap_or(&[])),
+            v => (Some(v), args),
+        };
+        let pkg = || -> Result<kirin_pkg::Package, String> {
+            kirin_pkg::Package::from_value(value.as_ref().ok_or(format!("`{name}` needs a package: {name} p, or p | {name}"))?, &self.base)
+        };
+        let profile = match rest.first() {
+            Some(Value::Str(p)) => p.clone(),
+            _ => "default".into(),
+        };
+        let store = store()?;
+        match name {
+            "pkg:plan" => {
+                let p = pkg()?;
+                let missing: Vec<Value> = p.closure().into_iter().filter(|q| !store.has(q)).map(|q| Value::Str(q.store_name())).collect();
+                Ok(Value::Record(vec![
+                    ("name".into(), Value::Str(p.full_name())),
+                    ("path".into(), Value::Path(store.path_of(&p).display().to_string())),
+                    ("built".into(), Value::Bool(missing.is_empty())),
+                    ("to-build".into(), Value::List(missing)),
+                    ("derivation".into(), Value::Str(p.derivation())),
+                ]))
+            }
+            "pkg:build" => store.realize(&pkg()?, &mut say).map(|b| Value::Path(b.path.display().to_string())),
+            "pkg:install" => {
+                let p = pkg()?;
+                let n = store.install(&profile, &p, &mut say)?;
+                Ok(Value::Str(format!("{} installed in {profile} (generation {n})", p.full_name())))
+            }
+            "pkg:uninstall" => match args.first() {
+                Some(Value::Str(n)) => {
+                    let profile = match args.get(1) {
+                        Some(Value::Str(p)) => p.clone(),
+                        _ => "default".into(),
+                    };
+                    store.uninstall(&profile, n).map(|g| Value::Str(format!("removed {n} from {profile} (generation {g})")))
+                }
+                _ => Err("`pkg:uninstall` needs the package's name: pkg:uninstall \"doom\"".into()),
+            },
+            "pkg:installed" => {
+                let profile = match args.first() {
+                    Some(Value::Str(p)) => p.clone(),
+                    _ => "default".into(),
+                };
+                store.installed(&profile).map(|l| installed_rows(&l))
+            }
+            "pkg:generations" => {
+                let profile = match args.first() {
+                    Some(Value::Str(p)) => p.clone(),
+                    _ => "default".into(),
+                };
+                Ok(Value::List(
+                    store
+                        .generations(&profile)?
+                        .into_iter()
+                        .map(|g| {
+                            Value::Record(vec![
+                                ("number".into(), Value::Int(g.number as i128)),
+                                ("current".into(), Value::Bool(g.current)),
+                                ("packages".into(), Value::List(g.packages.into_iter().map(|i| Value::Str(i.name)).collect())),
+                            ])
+                        })
+                        .collect(),
+                ))
+            }
+            "pkg:rollback" => {
+                let profile = match args.first() {
+                    Some(Value::Str(p)) => p.clone(),
+                    _ => "default".into(),
+                };
+                store.rollback(&profile).map(|g| Value::Str(format!("{profile} is at generation {g}")))
+            }
+            "pkg:store" => Ok(Value::List(
+                store.list()?.into_iter().map(|(n, size)| Value::Record(vec![("name".into(), Value::Str(n)), ("size".into(), Value::Size(size))])).collect(),
+            )),
+            "pkg:gc" => store.collect_garbage().map(|r| Value::List(r.into_iter().map(Value::Str).collect())),
+            _ => unreachable!(),
+        }
+    }
+}
+
 impl Host for HostFs {
-    fn command(&mut self, name: &str, _input: Value, args: Vec<Value>, _flags: &[String]) -> Option<Result<Value, String>> {
+    fn command(&mut self, name: &str, input: Value, args: Vec<Value>, _flags: &[String]) -> Option<Result<Value, String>> {
+        if PKG_COMMANDS.contains(&name) {
+            return Some(self.package(name, input, &args));
+        }
+        if name == "load" {
+            return Some(self.load(&args));
+        }
         let pattern = |i: usize| match args.get(i) {
             Some(Value::Str(s)) => Ok(s.clone()),
             _ => Err(format!("`{name}` needs a pattern string: {name} \"TODO\"")),
@@ -158,7 +286,7 @@ impl Host for HostFs {
     }
 
     fn is_command(&self, name: &str) -> bool {
-        matches!(name, "list" | "here" | "read" | "find:text" | "find:file" | "find:all")
+        matches!(name, "list" | "here" | "read" | "load" | "find:text" | "find:file" | "find:all") || PKG_COMMANDS.contains(&name)
     }
 
     fn navigate(&mut self, to: Navigation) -> Result<(), String> {
@@ -206,9 +334,11 @@ fn print_value(v: &Value) {
 fn main() {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
     let cwd = std::env::current_dir().unwrap_or_else(|_| home.clone());
-    let mut shell = Interpreter::new(HostFs { cwd, home });
+    let script = std::env::args().nth(1);
+    let base = script.as_ref().and_then(|f| Path::new(f).canonicalize().ok()).and_then(|f| f.parent().map(Path::to_path_buf)).unwrap_or_else(|| cwd.clone());
+    let mut shell = Interpreter::new(HostFs { cwd, home, base });
 
-    if let Some(file) = std::env::args().nth(1) {
+    if let Some(file) = script {
         let src = std::fs::read_to_string(&file).unwrap_or_else(|e| {
             eprintln!("{file}: {e}");
             std::process::exit(1)

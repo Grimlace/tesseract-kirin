@@ -1,5 +1,5 @@
 [workspace]
-members = ["lang", "cli"]
+members = ["lang", "cli", "pkg"]
 resolver = "3"
 
 [profile.dev]

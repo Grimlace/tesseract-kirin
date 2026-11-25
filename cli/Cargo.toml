@@ -11,3 +11,4 @@ path = "src/main.rs"
 
 [dependencies]
 kirin = { path = "../lang" }
+kirin-pkg = { path = "../pkg" }

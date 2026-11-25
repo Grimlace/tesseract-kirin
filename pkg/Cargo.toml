@@ -1,0 +1,11 @@
+[package]
+name = "kirin-pkg"
+version = "0.0.0"
+edition = "2024"
+description = "Kirin packages: derivations from Kirin values, a hash-addressed store, and the builder (host-side until the OS has networking and a filesystem)."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+kirin = { path = "../lang" }
+blake3 = "1"
+sha2 = "0.10"
