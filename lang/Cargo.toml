@@ -6,3 +6,7 @@ description = "Kirin, the OS shell, configuration and scripting language: lexer,
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+types = { path = "../../types/core" }
+
+[dev-dependencies]
+interfaces = { path = "../../types/interfaces" }

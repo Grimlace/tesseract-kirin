@@ -7,6 +7,7 @@
 //!   a [`Host`].
 //! - [`value`]: runtime values and their text form.
 //! - [`short`]: the fixed registry of short command names.
+//! - [`service`]: protocol methods as typed commands (`rng:next-u64`).
 //!
 //! `no_std` with `alloc`, so the same code runs in the OS shell and in the
 //! host REPL (`kirin-cli`).
@@ -19,6 +20,7 @@ pub mod ast;
 pub mod eval;
 pub mod lexer;
 pub mod parser;
+pub mod service;
 pub mod short;
 pub mod value;
 

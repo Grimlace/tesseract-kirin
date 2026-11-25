@@ -326,9 +326,9 @@ impl<H: Host> Interpreter<H> {
                 }
             }
             "length" => match input {
-                Value::List(items) => Ok(Value::Int(items.len() as i64)),
-                Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
-                Value::Record(fields) => Ok(Value::Int(fields.len() as i64)),
+                Value::List(items) => Ok(Value::Int(items.len() as i128)),
+                Value::Str(s) => Ok(Value::Int(s.chars().count() as i128)),
+                Value::Record(fields) => Ok(Value::Int(fields.len() as i128)),
                 v => Err(err(format!("a {} has no length", v.kind()))),
             },
             "reverse" => {
@@ -353,7 +353,7 @@ impl<H: Host> Interpreter<H> {
         Ok(match &e.kind {
             ExprKind::Nothing => Value::Nothing,
             ExprKind::Bool(b) => Value::Bool(*b),
-            ExprKind::Int(i) => Value::Int(*i),
+            ExprKind::Int(i) => Value::Int(*i as i128),
             ExprKind::Float(x) => Value::Float(*x),
             ExprKind::Size(b) => Value::Size(*b),
             ExprKind::Duration(d) => Value::Duration(*d),
@@ -400,7 +400,7 @@ impl<H: Host> Interpreter<H> {
             ExprKind::Unary(op, operand) => {
                 let v = self.expr(operand)?;
                 match (op, v) {
-                    (UnOp::Neg, Value::Int(i)) => Value::Int(i.checked_neg().ok_or_else(|| err("overflow".into()))?),
+                    (UnOp::Neg, Value::Int(i)) => Value::Int(i.checked_neg().and_then(crate::value::fit_int).ok_or_else(|| err("overflow".into()))?),
                     (UnOp::Neg, Value::Float(x)) => Value::Float(-x),
                     (UnOp::Neg, Value::Duration(d)) => Value::Duration(-d),
                     (UnOp::Not, Value::Bool(b)) => Value::Bool(!b),
@@ -450,7 +450,7 @@ impl<H: Host> Interpreter<H> {
     pub fn check(&self, v: Value, ty: &TypeExpr) -> core::result::Result<Value, String> {
         let mismatch = |v: &Value| format!("expected {ty}, got {v} ({})", v.kind());
         let int_range = |v: Value, min: i128, max: i128| match v {
-            Value::Int(i) if (min..=max).contains(&(i as i128)) => Ok(Value::Int(i)),
+            Value::Int(i) if (min..=max).contains(&i) => Ok(Value::Int(i)),
             Value::Int(i) => Err(format!("{i} doesn't fit in {ty}")),
             v => Err(mismatch(&v)),
         };
@@ -460,11 +460,12 @@ impl<H: Host> Interpreter<H> {
                 "u8" => int_range(v, 0, u8::MAX as i128),
                 "u16" => int_range(v, 0, u16::MAX as i128),
                 "u32" => int_range(v, 0, u32::MAX as i128),
-                "u64" => int_range(v, 0, i64::MAX as i128),
+                "u64" => int_range(v, 0, u64::MAX as i128),
                 "s8" => int_range(v, i8::MIN as i128, i8::MAX as i128),
                 "s16" => int_range(v, i16::MIN as i128, i16::MAX as i128),
                 "s32" => int_range(v, i32::MIN as i128, i32::MAX as i128),
-                "s64" | "int" => int_range(v, i64::MIN as i128, i64::MAX as i128),
+                "s64" => int_range(v, i64::MIN as i128, i64::MAX as i128),
+                "int" => int_range(v, crate::value::INT_MIN, crate::value::INT_MAX),
                 "f32" | "f64" | "float" => match v {
                     Value::Float(x) => Ok(Value::Float(x)),
                     Value::Int(i) => Ok(Value::Float(i as f64)),
@@ -571,12 +572,12 @@ fn binary(op: BinOp, a: Value, b: Value) -> core::result::Result<Value, String> 
         _ => None,
     };
     Ok(match (op, &a, &b) {
-        (BinOp::Add, Int(x), Int(y)) => Int(x.checked_add(*y).ok_or_else(overflow)?),
-        (BinOp::Sub, Int(x), Int(y)) => Int(x.checked_sub(*y).ok_or_else(overflow)?),
-        (BinOp::Mul, Int(x), Int(y)) => Int(x.checked_mul(*y).ok_or_else(overflow)?),
+        (BinOp::Add, Int(x), Int(y)) => Int(x.checked_add(*y).and_then(crate::value::fit_int).ok_or_else(overflow)?),
+        (BinOp::Sub, Int(x), Int(y)) => Int(x.checked_sub(*y).and_then(crate::value::fit_int).ok_or_else(overflow)?),
+        (BinOp::Mul, Int(x), Int(y)) => Int(x.checked_mul(*y).and_then(crate::value::fit_int).ok_or_else(overflow)?),
         (BinOp::Div | BinOp::Rem, Int(_), Int(0)) => return Err("division by zero".into()),
-        (BinOp::Div, Int(x), Int(y)) => Int(x.checked_div(*y).ok_or_else(overflow)?),
-        (BinOp::Rem, Int(x), Int(y)) => Int(x.checked_rem(*y).ok_or_else(overflow)?),
+        (BinOp::Div, Int(x), Int(y)) => Int(x.checked_div(*y).and_then(crate::value::fit_int).ok_or_else(overflow)?),
+        (BinOp::Rem, Int(x), Int(y)) => Int(x.checked_rem(*y).and_then(crate::value::fit_int).ok_or_else(overflow)?),
         (_, Int(_) | Float(_), Int(_) | Float(_)) => {
             let (x, y) = (float(&a).expect("number"), float(&b).expect("number"));
             Float(match op {
@@ -589,12 +590,12 @@ fn binary(op: BinOp, a: Value, b: Value) -> core::result::Result<Value, String> 
         }
         (BinOp::Add, Size(x), Size(y)) => Size(x.checked_add(*y).ok_or_else(overflow)?),
         (BinOp::Sub, Size(x), Size(y)) => Size(x.checked_sub(*y).ok_or_else(|| "size went below zero".to_string())?),
-        (BinOp::Mul, Size(x), Int(n)) | (BinOp::Mul, Int(n), Size(x)) if *n >= 0 => Size(x.checked_mul(*n as u64).ok_or_else(overflow)?),
-        (BinOp::Div, Size(x), Int(n)) if *n > 0 => Size(x / *n as u64),
+        (BinOp::Mul, Size(x), Int(n)) | (BinOp::Mul, Int(n), Size(x)) if *n >= 0 => Size(u64::try_from(*n).ok().and_then(|n| x.checked_mul(n)).ok_or_else(overflow)?),
+        (BinOp::Div, Size(x), Int(n)) if *n > 0 => Size(u64::try_from(*n).map_or(0, |n| x / n)),
         (BinOp::Add, Duration(x), Duration(y)) => Duration(x.checked_add(*y).ok_or_else(overflow)?),
         (BinOp::Sub, Duration(x), Duration(y)) => Duration(x.checked_sub(*y).ok_or_else(overflow)?),
-        (BinOp::Mul, Duration(x), Int(n)) | (BinOp::Mul, Int(n), Duration(x)) => Duration(x.checked_mul(*n).ok_or_else(overflow)?),
-        (BinOp::Div, Duration(x), Int(n)) if *n != 0 => Duration(x / n),
+        (BinOp::Mul, Duration(x), Int(n)) | (BinOp::Mul, Int(n), Duration(x)) => Duration(i64::try_from(*n).ok().and_then(|n| x.checked_mul(n)).ok_or_else(overflow)?),
+        (BinOp::Div, Duration(x), Int(n)) if *n != 0 => Duration(i64::try_from(*n).ok().and_then(|n| x.checked_div(n)).unwrap_or(0)),
         (BinOp::Add, Str(x), Str(y)) => Str(format!("{x}{y}")),
         (BinOp::Add, List(x), List(y)) => List(x.iter().chain(y).cloned().collect()),
         _ => return Err(cant(&a, &b)),

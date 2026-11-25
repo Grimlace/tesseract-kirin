@@ -111,8 +111,8 @@ impl HostFs {
                 if let Some(at) = line.find(pattern) {
                     rows.push(Value::Record(vec![
                         ("file".into(), Value::Path(self.show_path(&file))),
-                        ("line".into(), Value::Int(i as i64 + 1)),
-                        ("column".into(), Value::Int(line[..at].chars().count() as i64 + 1)),
+                        ("line".into(), Value::Int(i as i128 + 1)),
+                        ("column".into(), Value::Int(line[..at].chars().count() as i128 + 1)),
                         ("text".into(), Value::Str(line.trim().chars().take(120).collect())),
                     ]));
                 }

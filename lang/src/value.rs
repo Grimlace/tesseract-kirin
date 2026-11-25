@@ -16,7 +16,9 @@ use core::fmt::{self, Write};
 pub enum Value {
     Nothing,
     Bool(bool),
-    Int(i64),
+    /// Any whole number from `s64`'s minimum to `u64`'s maximum (see
+    /// [`fit_int`]), so every WIT integer converts without loss.
+    Int(i128),
     Float(f64),
     /// Bytes.
     Size(u64),
@@ -39,6 +41,15 @@ pub enum Value {
 pub struct ClosureValue {
     pub code: Rc<Closure>,
     pub captured: Vec<(String, Value)>,
+}
+
+/// The range of `int`: every `s64` and every `u64`.
+pub const INT_MIN: i128 = i64::MIN as i128;
+pub const INT_MAX: i128 = u64::MAX as i128;
+
+/// `i` if it's in [`INT_MIN`]`..=`[`INT_MAX`].
+pub fn fit_int(i: i128) -> Option<i128> {
+    (INT_MIN..=INT_MAX).contains(&i).then_some(i)
 }
 
 impl Value {
