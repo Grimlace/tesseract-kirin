@@ -189,7 +189,7 @@ impl HostFs {
         }
         let base = path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| self.base.clone());
         let mut k = Interpreter::new(HostFs { cwd: self.cwd.clone(), home: self.home.clone(), base });
-        let v = k.run(&src).map_err(|e| format!("in {}:\n{}", path.display(), e.render(&src)))?;
+        let v = k.run_named(&path.display().to_string(), &src).map_err(|e| format!("in {}:\n{}", path.display(), e.render(&src)))?;
         IMPORTS.with(|c| c.borrow_mut().insert(key, v.clone()));
         Ok(v)
     }

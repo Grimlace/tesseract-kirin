@@ -205,6 +205,7 @@ fn commands_flags_and_input() {
 #[test]
 fn variables_have_a_dollar_and_words_are_text() {
     fails("echo $hello", "`$hello` isn't declared");
+    fails("name :: 1\necho $nmae", "did you mean `$name`?");
     // Bare words are text: names of files, with dots, need no quotes.
     assert_eq!(text("echo hello notas.txt v1.2"), r#"["hello", "notas.txt", "v1.2"]"#);
     assert_eq!(text("echo \"file 1.txt\""), r#"["file 1.txt"]"#);
@@ -259,8 +260,31 @@ fn declared_arguments_are_checked_and_paths_decoded() {
 }
 
 #[test]
+fn errors_inside_functions_from_elsewhere_show_where_they_are() {
+    let mut k = Interpreter::new(Fake::default());
+    k.run_named("lib.kirin", "pad :: fn(x) {\n    $x + \"!\"\n}").unwrap();
+    let src = "pad 5";
+    let e = k.run(src).unwrap_err();
+    let shown = e.render(src);
+    assert!(shown.contains("2 |     $x + \"!\""), "the line in lib.kirin: {shown}");
+    assert!(shown.contains("(in lib.kirin)"), "{shown}");
+    // Errors in what was typed still point at what was typed.
+    let e = k.run("pad").unwrap_err();
+    assert!(e.render("pad").contains("1 | pad"), "{}", e.render("pad"));
+}
+
+#[test]
+fn functions_with_all_defaults_are_called_when_piped_into_commands() {
+    assert_eq!(text("pkg :: fn(opt: s64 = 2) { { opt: $opt } }\n$pkg | input"), "{ opt: 2 }");
+    assert_eq!(text("pkg :: fn(opt: s64 = 2) { { opt: $opt } }\n$pkg(opt: 3) | input"), "{ opt: 3 }");
+    // Not into builtins, and not functions that need arguments.
+    assert_eq!(text("f :: fn(x) { $x }\n[$f] | length"), "1");
+}
+
+#[test]
 fn lists_join_and_replace() {
     assert_eq!(text("[1, 2] + [3]"), "[1, 2, 3]");
+    assert_eq!(text("[(\".profile\" | starts-with \".\"), (\"notes.md\" | ends-with \".txt\")]"), "[true, false]");
     assert_eq!(text("[\"-O2\", \"-g\"] | join \" \""), r#""-O2 -g""#);
     let src = "
         ssl :: { name: \"openssl\", version: \"3.0\" }

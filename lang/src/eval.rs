@@ -104,17 +104,26 @@ pub struct Interpreter<H: Host> {
     pub host: H,
     /// `scopes[0]` is the global scope.
     scopes: Vec<Scope>,
+    /// What's being run.
+    source: Option<Rc<crate::Source>>,
 }
 
-const BUILTINS: &[&str] = &["where", "sort-by", "each", "first", "last", "length", "reverse", "fail", "join", "replace"];
+const BUILTINS: &[&str] = &["where", "sort-by", "each", "first", "last", "length", "reverse", "fail", "join", "replace", "starts-with", "ends-with"];
 
 impl<H: Host> Interpreter<H> {
     pub fn new(host: H) -> Self {
-        Interpreter { host, scopes: vec![Vec::new()] }
+        Interpreter { host, scopes: vec![Vec::new()], source: None }
     }
 
     /// Parse and run `src`; the value of the last statement.
     pub fn run(&mut self, src: &str) -> Result<Value> {
+        self.run_named("input", src)
+    }
+
+    /// Run `src`, known as `name` in errors that surface elsewhere (a file
+    /// path, for imports).
+    pub fn run_named(&mut self, name: &str, src: &str) -> Result<Value> {
+        self.source = Some(Rc::new(crate::Source { name: name.into(), text: src.into() }));
         let program = crate::parser::parse(src)?;
         let mut last = Value::Nothing;
         for stmt in &program {
@@ -264,6 +273,12 @@ impl<H: Host> Interpreter<H> {
         if let Some((n, _)) = c.named.first() {
             return Err(err(format!("`{name}` is a command, not a function: it takes no named arguments (`{n}:`)")));
         }
+        // A function whose parameters all have defaults, piped into a
+        // command, is called first: `$doom | pkg:install os`.
+        let input = match input {
+            Value::Closure(f) if f.code.params.iter().all(|p| p.default.is_some()) => self.call_with(&f, Vec::new(), Vec::new(), &c.span)?,
+            other => other,
+        };
         let mut args = Vec::with_capacity(c.args.len());
         for a in &c.args {
             args.push(self.expr(a)?);
@@ -331,7 +346,7 @@ impl<H: Host> Interpreter<H> {
             };
             let value = match (given, &p.default) {
                 (Some(v), _) => Ok(v),
-                (None, Some(default)) => self.expr(default),
+                (None, Some(default)) => self.expr(default).map_err(|e| in_source(e, &closure.source)),
                 (None, None) => Err(e(format!("missing argument `{}`", p.name))),
             };
             let value = match value {
@@ -353,7 +368,7 @@ impl<H: Host> Interpreter<H> {
             };
             self.scopes.last_mut().unwrap().push((p.name.clone(), Binding { value, mutable: false, ty: p.ty.clone() }));
         }
-        let result = bound.and_then(|()| self.block(&code.body));
+        let result = bound.and_then(|()| self.block(&code.body).map_err(|e| in_source(e, &closure.source)));
         self.scopes.truncate(1);
         self.scopes.extend(saved);
         let value = result?;
@@ -463,6 +478,15 @@ impl<H: Host> Interpreter<H> {
                 Value::Record(fields) => Ok(Value::Int(fields.len() as i128)),
                 v => Err(err(format!("a {} has no length", v.kind()))),
             },
+            // `$name | starts-with "."`
+            "starts-with" | "ends-with" => {
+                let (Value::Str(text) | Value::Path(text)) = input else { return Err(err(format!("`{name}` takes text as its input"))) };
+                let affix = match arg(0).map(|a| self.expr(a)).transpose()? {
+                    Some(Value::Str(s)) => s,
+                    _ => return Err(err(format!("`{name}` takes the text to look for: {name} \".\""))),
+                };
+                Ok(Value::Bool(if name == "starts-with" { text.starts_with(&affix) } else { text.ends_with(&affix) }))
+            }
             // `[a, b] | join ", "`: the items as text, between separators.
             "join" => {
                 let sep = match arg(0).map(|a| self.expr(a)).transpose()? {
@@ -534,7 +558,13 @@ impl<H: Host> Interpreter<H> {
             ExprKind::Case(c) => Value::Case(c.clone()),
             ExprKind::Var(n) => match self.lookup(n) {
                 Some(b) => b.value.clone(),
-                None => return Err(err(format!("`${n}` isn't declared (declare it with `{n} :: ...`)"))),
+                None => {
+                    let close = self.scopes.iter().flatten().map(|(k, _)| k.as_str()).filter(|k| distance(k, n) <= 2.min(n.len() / 2)).min_by_key(|k| distance(k, n));
+                    return Err(err(match close {
+                        Some(k) => format!("`${n}` isn't declared; did you mean `${k}`?"),
+                        None => format!("`${n}` isn't declared (declare it with `{n} :: ...`)"),
+                    }));
+                }
             },
             ExprKind::Word(w) => Value::Str(w.clone()),
             ExprKind::Interp(parts) => {
@@ -633,7 +663,7 @@ impl<H: Host> Interpreter<H> {
                 // Everything visible here, top level included: a function
                 // imported from another file keeps that file's names.
                 let captured = self.scopes.iter().flat_map(|s| s.iter()).map(|(n, b)| (n.clone(), b.value.clone())).collect();
-                Value::Closure(Rc::new(ClosureValue { code: code.clone(), captured }))
+                Value::Closure(Rc::new(ClosureValue { code: code.clone(), captured, source: self.source.clone() }))
             }
             ExprKind::Pipeline(p) => self.pipeline(p)?,
             ExprKind::Type(t) => Value::Type(Rc::new(t.clone())),
@@ -729,6 +759,30 @@ fn field_of(base: &Value, field: &str) -> core::result::Result<Value, String> {
         Value::List(rows) => rows.iter().map(|r| field_of(r, field)).collect::<core::result::Result<_, _>>().map(Value::List),
         v => Err(format!("a {} has no fields", v.kind())),
     }
+}
+
+/// Edits (insert, delete, replace a character) from `a` to `b`.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for j in 0..b.len() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + (ca != b[j]) as usize).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
+}
+
+/// `e`, marked as coming from `source` unless it already says where.
+fn in_source(mut e: Error, source: &Option<Rc<crate::Source>>) -> Error {
+    if e.source.is_none() {
+        e.source = source.clone();
+    }
+    e
 }
 
 /// The name an import binds when it isn't given one: `"kirin:files"` →

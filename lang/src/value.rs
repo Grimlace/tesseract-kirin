@@ -41,6 +41,8 @@ pub enum Value {
 pub struct ClosureValue {
     pub code: Rc<Closure>,
     pub captured: Vec<(String, Value)>,
+    /// Where it was written, so errors inside it point there.
+    pub source: Option<Rc<crate::Source>>,
 }
 
 /// The range of `int`: every `s64` and every `u64`.
