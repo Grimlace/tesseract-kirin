@@ -30,6 +30,39 @@ pub enum Navigation<'a> {
 
 /// Everything outside the language: the system's commands and the current
 /// directory.
+/// What kind of value a command's argument is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgKind {
+    /// A path: a word, a string or a path literal.
+    Path,
+    /// Text: a word or a string.
+    Text,
+    Any,
+}
+
+/// One argument a command declares.
+#[derive(Clone, Copy, Debug)]
+pub struct Arg {
+    pub name: &'static str,
+    pub kind: ArgKind,
+    pub optional: bool,
+}
+
+impl Arg {
+    pub const fn path(name: &'static str) -> Arg {
+        Arg { name, kind: ArgKind::Path, optional: false }
+    }
+    pub const fn text(name: &'static str) -> Arg {
+        Arg { name, kind: ArgKind::Text, optional: false }
+    }
+    pub const fn any(name: &'static str) -> Arg {
+        Arg { name, kind: ArgKind::Any, optional: false }
+    }
+    pub const fn optional(self) -> Arg {
+        Arg { optional: true, ..self }
+    }
+}
+
 pub trait Host {
     /// Run command `name` (short forms already expanded) with the
     /// pipeline's `input`. `None` if there's no such command.
@@ -41,6 +74,13 @@ pub trait Host {
     /// importing file) or a module of the standard library (`"kirin:x"`).
     fn import(&mut self, spec: &str) -> core::result::Result<Value, String> {
         Err(alloc::format!("can't import `{spec}` here"))
+    }
+
+    /// The arguments command `name` takes, if it declares them: they're
+    /// checked before it runs, and words become paths where paths go.
+    fn signature(&self, name: &str) -> Option<Vec<Arg>> {
+        let _ = name;
+        None
     }
 
     /// Whether `name` is one of the host's commands (for error hints).
@@ -66,7 +106,7 @@ pub struct Interpreter<H: Host> {
     scopes: Vec<Scope>,
 }
 
-const BUILTINS: &[&str] = &["where", "sort-by", "each", "first", "last", "length", "reverse", "fail"];
+const BUILTINS: &[&str] = &["where", "sort-by", "each", "first", "last", "length", "reverse", "fail", "join", "replace"];
 
 impl<H: Host> Interpreter<H> {
     pub fn new(host: H) -> Self {
@@ -205,7 +245,11 @@ impl<H: Host> Interpreter<H> {
                         for a in &c.args {
                             args.push(self.expr(a)?);
                         }
-                        self.call_closure(&closure, args, &c.span)
+                        let mut named = Vec::new();
+                        for (n, a) in &c.named {
+                            named.push((n.clone(), self.expr(a)?));
+                        }
+                        self.call_with(&closure, args, named, &c.span)
                     }
                     v if c.args.is_empty() && c.flags.is_empty() && matches!(input, Value::Nothing) => Ok(v),
                     v => Err(err(format!("`{}` is a {}, not a command", c.name, v.kind()))),
@@ -217,9 +261,32 @@ impl<H: Host> Interpreter<H> {
         if BUILTINS.contains(&name) {
             return self.builtin(name, c, input);
         }
+        if let Some((n, _)) = c.named.first() {
+            return Err(err(format!("`{name}` is a command, not a function: it takes no named arguments (`{n}:`)")));
+        }
         let mut args = Vec::with_capacity(c.args.len());
         for a in &c.args {
             args.push(self.expr(a)?);
+        }
+        // Commands that declare their arguments get them checked, and
+        // words and strings where a path is expected become paths.
+        if let Some(sig) = self.host.signature(name) {
+            let required = sig.iter().filter(|a| !a.optional).count();
+            if args.len() < required || args.len() > sig.len() {
+                let usage: Vec<String> = sig.iter().map(|a| if a.optional { format!("[{}]", a.name) } else { a.name.to_string() }).collect();
+                return Err(err(format!("`{name}` takes {}: {name} {}", if sig.len() == 1 { "one argument".into() } else { format!("{required} to {} arguments", sig.len()) }, usage.join(" "))));
+            }
+            for (a, spec) in args.iter_mut().zip(&sig) {
+                match (spec.kind, &*a) {
+                    (ArgKind::Path, Value::Str(s)) => *a = Value::Path(s.clone()),
+                    (ArgKind::Path, Value::Path(_)) | (ArgKind::Any, _) => {}
+                    (ArgKind::Text, Value::Str(_) | Value::Path(_)) => {}
+                    (kind, v) => {
+                        let want = if kind == ArgKind::Path { "a path" } else { "text" };
+                        return Err(err(format!("`{name}`: `{}` must be {want}, not a {}", spec.name, v.kind())));
+                    }
+                }
+            }
         }
         match self.host.command(name, input, args, &c.flags) {
             Some(result) => result.map_err(err),
@@ -228,24 +295,65 @@ impl<H: Host> Interpreter<H> {
     }
 
     pub fn call_closure(&mut self, closure: &Rc<ClosureValue>, args: Vec<Value>, span: &Span) -> Result<Value> {
+        self.call_with(closure, args, Vec::new(), span)
+    }
+
+    /// Call with positional arguments, then named ones; parameters given
+    /// neither take their defaults.
+    pub fn call_with(&mut self, closure: &Rc<ClosureValue>, args: Vec<Value>, mut named: Vec<(String, Value)>, span: &Span) -> Result<Value> {
         let code = &closure.code;
-        if args.len() != code.params.len() {
-            return Err(Error::new(format!("expected {} arguments, got {}", code.params.len(), args.len()), span.clone()));
+        let e = |m: String| Error::new(m, span.clone());
+        if args.len() > code.params.len() {
+            return Err(e(format!("expected at most {} arguments, got {}", code.params.len(), args.len())));
         }
-        let mut frame = Vec::new();
-        for (p, a) in code.params.iter().zip(args) {
-            let a = match &p.ty {
-                Some(ty) => self.check(a, ty).map_err(|m| Error::new(format!("argument `{}`: {m}", p.name), span.clone()))?,
-                None => a,
-            };
-            frame.push((p.name.clone(), Binding { value: a, mutable: false, ty: p.ty.clone() }));
+        if let Some((n, _)) = named.iter().find(|(n, _)| !code.params.iter().any(|p| p.name == *n)) {
+            let names: Vec<&str> = code.params.iter().map(|p| p.name.as_str()).collect();
+            return Err(e(format!("no parameter `{n}` (there are: {})", names.join(", "))));
         }
         let captured: Scope =
             closure.captured.iter().map(|(n, v)| (n.clone(), Binding { value: v.clone(), mutable: false, ty: None })).collect();
         // Run with globals, the captured names and the parameters only.
         let saved = self.scopes.split_off(1);
         self.scopes.push(captured);
-        let result = self.scoped(frame, |me| me.block(&code.body));
+        self.scopes.push(Vec::new());
+        let mut args = args.into_iter();
+        let mut bound: Result<()> = Ok(());
+        for p in &code.params {
+            let given = match args.next() {
+                Some(a) => {
+                    if named.iter().any(|(n, _)| *n == p.name) {
+                        bound = Err(e(format!("`{}` given twice", p.name)));
+                        break;
+                    }
+                    Some(a)
+                }
+                None => named.iter().position(|(n, _)| *n == p.name).map(|i| named.swap_remove(i).1),
+            };
+            let value = match (given, &p.default) {
+                (Some(v), _) => Ok(v),
+                (None, Some(default)) => self.expr(default),
+                (None, None) => Err(e(format!("missing argument `{}`", p.name))),
+            };
+            let value = match value {
+                Ok(v) => v,
+                Err(err) => {
+                    bound = Err(err);
+                    break;
+                }
+            };
+            let value = match &p.ty {
+                Some(ty) => match self.check(value, ty) {
+                    Ok(v) => v,
+                    Err(m) => {
+                        bound = Err(e(format!("argument `{}`: {m}", p.name)));
+                        break;
+                    }
+                },
+                None => value,
+            };
+            self.scopes.last_mut().unwrap().push((p.name.clone(), Binding { value, mutable: false, ty: p.ty.clone() }));
+        }
+        let result = bound.and_then(|()| self.block(&code.body));
         self.scopes.truncate(1);
         self.scopes.extend(saved);
         let value = result?;
@@ -355,6 +463,46 @@ impl<H: Host> Interpreter<H> {
                 Value::Record(fields) => Ok(Value::Int(fields.len() as i128)),
                 v => Err(err(format!("a {} has no length", v.kind()))),
             },
+            // `[a, b] | join ", "`: the items as text, between separators.
+            "join" => {
+                let sep = match arg(0).map(|a| self.expr(a)).transpose()? {
+                    None => String::new(),
+                    Some(Value::Str(s)) => s,
+                    Some(v) => return Err(err(format!("`join` takes text to put between items, not a {}", v.kind()))),
+                };
+                let parts: Vec<String> = list(input)?
+                    .iter()
+                    .map(|v| match v {
+                        Value::Str(s) | Value::Path(s) => s.clone(),
+                        v => crate::value::show(v),
+                    })
+                    .collect();
+                Ok(Value::Str(parts.join(&sep)))
+            }
+            // `$system | replace $openssl $my-openssl`: every value equal to
+            // the first, anywhere inside, becomes the second.
+            "replace" => {
+                let (Some(old), Some(new)) = (arg(0), arg(1)) else { return Err(err("`replace` takes what to replace and what with: replace $old $new".into())) };
+                let (old, new) = (self.expr(old)?, self.expr(new)?);
+                fn walk(v: Value, old: &Value, new: &Value, n: &mut usize) -> Value {
+                    if v == *old {
+                        *n += 1;
+                        return new.clone();
+                    }
+                    match v {
+                        Value::List(items) => Value::List(items.into_iter().map(|x| walk(x, old, new, n)).collect()),
+                        Value::Record(fields) => Value::Record(fields.into_iter().map(|(k, x)| (k, walk(x, old, new, n))).collect()),
+                        Value::Option(Some(x)) => Value::Option(Some(Box::new(walk(*x, old, new, n)))),
+                        other => other,
+                    }
+                }
+                let mut replaced = 0;
+                let out = walk(input, &old, &new, &mut replaced);
+                if replaced == 0 {
+                    return Err(err("nothing to replace: the value isn't in there".into()));
+                }
+                Ok(out)
+            }
             "reverse" => {
                 let mut items = list(input)?;
                 items.reverse();
@@ -428,6 +576,19 @@ impl<H: Host> Interpreter<H> {
                     _ => Value::Result(Err(payload)),
                 }
             }
+            ExprKind::Apply(f, args, named) => {
+                let callee = self.expr(f)?;
+                let Value::Closure(closure) = callee else { return Err(err(format!("a {} can't be called", callee.kind()))) };
+                let mut values = Vec::new();
+                for a in args {
+                    values.push(self.expr(a)?);
+                }
+                let mut nv = Vec::new();
+                for (n, a) in named {
+                    nv.push((n.clone(), self.expr(a)?));
+                }
+                self.call_with(&closure, values, nv, &e.span)?
+            }
             ExprKind::Field(base, field) => {
                 let base = self.expr(base)?;
                 field_of(&base, field).map_err(err)?
@@ -469,7 +630,9 @@ impl<H: Host> Interpreter<H> {
             ExprKind::Block(body) => self.block(body)?,
             ExprKind::Closure(code) => {
                 // Capture every non-global name visible here, innermost last.
-                let captured = self.scopes[1..].iter().flat_map(|s| s.iter()).map(|(n, b)| (n.clone(), b.value.clone())).collect();
+                // Everything visible here, top level included: a function
+                // imported from another file keeps that file's names.
+                let captured = self.scopes.iter().flat_map(|s| s.iter()).map(|(n, b)| (n.clone(), b.value.clone())).collect();
                 Value::Closure(Rc::new(ClosureValue { code: code.clone(), captured }))
             }
             ExprKind::Pipeline(p) => self.pipeline(p)?,

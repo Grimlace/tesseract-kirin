@@ -34,4 +34,12 @@ pub mod package;
 pub mod store;
 
 pub use package::{Package, Source};
+
+/// The standard modules, by name (`import "kirin:build"`).
+pub fn std_module(name: &str) -> Option<&'static str> {
+    match name {
+        "build" => Some(include_str!("../std/build.kirin")),
+        _ => None,
+    }
+}
 pub use store::{Built, Store};

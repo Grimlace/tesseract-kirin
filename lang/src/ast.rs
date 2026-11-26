@@ -45,6 +45,8 @@ pub enum Stage {
 pub struct Call {
     pub name: String,
     pub args: Vec<Expr>,
+    /// `name: value` arguments (for functions).
+    pub named: Vec<(String, Expr)>,
     pub flags: Vec<String>,
     pub span: Span,
 }
@@ -108,6 +110,8 @@ pub enum ExprKind {
     /// `some(x)`, `ok(x)`, `err(x)`; `none` is `Variant("none", None)`.
     Variant(String, Option<Box<Expr>>),
     Field(Box<Expr>, String),
+    /// `$f(1, name: value)`: calling a function value.
+    Apply(Box<Expr>, Vec<Expr>, Vec<(String, Expr)>),
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     If { cond: Box<Expr>, then: Block, otherwise: Option<Box<Expr>> },
@@ -123,6 +127,9 @@ pub enum ExprKind {
 pub struct Param {
     pub name: String,
     pub ty: Option<TypeExpr>,
+    /// `name: T = default`: evaluated when the argument isn't given, with
+    /// the earlier parameters in scope.
+    pub default: Option<Expr>,
 }
 
 /// `fn(a: T) -> R { ... }` or `{ |a| ... }`

@@ -19,6 +19,7 @@
 //!
 //! Run a file instead of the prompt with `kirin script.kirin`.
 
+use kirin::eval::Arg;
 use kirin::{Host, Interpreter, Navigation, Value, show};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -171,16 +172,22 @@ impl HostFs {
     /// evaluated on its own, with paths in it relative to it. Cached by the
     /// file's content, so importing the same file twice evaluates it once.
     fn import_file(&mut self, spec: &str) -> Result<Value, String> {
-        if let Some(module) = spec.strip_prefix("kirin:") {
-            return Err(format!("there's no standard module `{module}` yet"));
-        }
-        let path = if Path::new(spec).is_absolute() { PathBuf::from(spec) } else { self.base.join(spec) };
-        let src = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (path, src) = match spec.strip_prefix("kirin:") {
+            Some(module) => {
+                let src = kirin_pkg::std_module(module).ok_or_else(|| format!("there's no standard module `{module}` (there is: build)"))?;
+                (PathBuf::from(format!("kirin:{module}")), src.to_string())
+            }
+            None => {
+                let path = if Path::new(spec).is_absolute() { PathBuf::from(spec) } else { self.base.join(spec) };
+                let src = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                (path, src)
+            }
+        };
         let key = (path.clone(), src.clone());
         if let Some(v) = IMPORTS.with(|c| c.borrow().get(&key).cloned()) {
             return Ok(v);
         }
-        let base = path.parent().map(Path::to_path_buf).unwrap_or_else(|| self.base.clone());
+        let base = path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or_else(|| self.base.clone());
         let mut k = Interpreter::new(HostFs { cwd: self.cwd.clone(), home: self.home.clone(), base });
         let v = k.run(&src).map_err(|e| format!("in {}:\n{}", path.display(), e.render(&src)))?;
         IMPORTS.with(|c| c.borrow_mut().insert(key, v.clone()));
@@ -297,6 +304,16 @@ impl Host for HostFs {
 
     fn import(&mut self, spec: &str) -> Result<Value, String> {
         self.import_file(spec)
+    }
+
+    fn signature(&self, name: &str) -> Option<Vec<Arg>> {
+        Some(match name {
+            "list" => vec![Arg::path("dir").optional()],
+            "read" => vec![Arg::path("file")],
+            "here" => vec![],
+            "find:text" | "find:file" | "find:all" => vec![Arg::text("pattern"), Arg::path("dir").optional()],
+            _ => return None,
+        })
     }
 
     fn is_command(&self, name: &str) -> bool {

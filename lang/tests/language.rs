@@ -3,6 +3,7 @@
 //! row scopes, short forms, navigation, imports, and errors that point at
 //! the problem.
 
+use kirin::eval::Arg;
 use kirin::{Error, Host, Interpreter, Navigation, Value, parse, show};
 
 /// A fake system: `list` returns three files; `echo` returns its
@@ -27,12 +28,18 @@ impl Host for Fake {
             "echo" => Ok(Value::List(args)),
             "flags" => Ok(Value::List(flags.iter().map(|f| Value::Str(f.clone())).collect())),
             "input" => Ok(input),
+            // Declares one path and an optional count.
+            "open" => Ok(Value::List(args)),
             _ => return None,
         })
     }
 
     fn is_command(&self, name: &str) -> bool {
-        matches!(name, "list" | "echo" | "flags" | "input")
+        matches!(name, "list" | "echo" | "flags" | "input" | "open")
+    }
+
+    fn signature(&self, name: &str) -> Option<Vec<Arg>> {
+        (name == "open").then(|| vec![Arg::path("file"), Arg::any("count").optional()])
     }
 
     fn navigate(&mut self, to: Navigation) -> Result<(), String> {
@@ -222,6 +229,46 @@ fn strings_interpolate_and_raw_strings_dont() {
     let src = "x :: 1\n\"{$x + \"a\"}\"";
     let e = run(src).unwrap_err();
     assert_eq!(e.line_column(src), (2, 3), "errors inside point into the string");
+}
+
+#[test]
+fn named_parameters_and_defaults() {
+    let src = "
+        greet :: fn(name: string, greeting: string = \"hola\", mark: string = \"!\") { \"{$greeting}, {$name}{$mark}\" }
+        [(greet mundo), (greet mundo greeting: hello), $greet(\"ana\", mark: \"?\"), $greet(name: \"x\")]";
+    assert_eq!(text(src), r#"["hola, mundo!", "hello, mundo!", "hola, ana?", "hola, x!"]"#);
+    // A default can use the parameters before it.
+    assert_eq!(text("f :: fn(a: s64, b: s64 = $a * 2) { $a + $b }\nf 5"), "15");
+    // Functions in records are called the same way.
+    assert_eq!(text("m :: { twice: fn(x) { $x * 2 } }\n$m.twice(21)"), "42");
+    fails("f :: fn(a) { $a }\nf", "missing argument `a`");
+    fails("f :: fn(a) { $a }\nf b: 1", "no parameter `b` (there are: a)");
+    fails("f :: fn(a) { $a }\n$f(1, a: 2)", "`a` given twice");
+    fails("echo x: 1", "takes no named arguments");
+}
+
+#[test]
+fn declared_arguments_are_checked_and_paths_decoded() {
+    // Words and strings become paths where a path is declared.
+    assert_eq!(text("open notas.txt"), "[notas.txt]");
+    assert_eq!(text("open \"file 1.txt\" 3"), "[file 1.txt, 3]");
+    assert_eq!(text("open docs/a.md"), "[docs/a.md]");
+    fails("open", "`open` takes 1 to 2 arguments: open file [count]");
+    fails("open a b c", "takes 1 to 2 arguments");
+    fails("open 5", "`open`: `file` must be a path, not a int");
+}
+
+#[test]
+fn lists_join_and_replace() {
+    assert_eq!(text("[1, 2] + [3]"), "[1, 2, 3]");
+    assert_eq!(text("[\"-O2\", \"-g\"] | join \" \""), r#""-O2 -g""#);
+    let src = "
+        ssl :: { name: \"openssl\", version: \"3.0\" }
+        mine :: { name: \"openssl\", version: \"3.4\" }
+        app :: { name: \"curl\", inputs: { tls: $ssl, other: [$ssl] } }
+        ($app | replace $ssl $mine).inputs.other";
+    assert_eq!(text(src), r#"[{ name: "openssl", version: "3.4" }]"#);
+    fails("[1] | replace 2 3", "nothing to replace");
 }
 
 #[test]

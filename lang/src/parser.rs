@@ -245,6 +245,7 @@ impl Parser {
         let start = self.peek().span.start;
         let Tok::Name(name) = self.bump().tok else { unreachable!("callers check for a name") };
         let mut args = Vec::new();
+        let mut named = Vec::new();
         let mut flags = Vec::new();
         loop {
             match &self.peek().tok {
@@ -253,10 +254,17 @@ impl Parser {
                     flags.push(f.clone());
                     self.bump();
                 }
+                // `opt: "-O3"`: a named argument.
+                Tok::Name(n) if self.peek_at(1).tok == Tok::Colon && !KEYWORDS.contains(&n.as_str()) => {
+                    let n = n.clone();
+                    self.bump();
+                    self.bump();
+                    named.push((n, self.expr()?));
+                }
                 _ => args.push(self.expr()?),
             }
         }
-        Ok(Call { name, args, flags, span: self.since(start) })
+        Ok(Call { name, args, named, flags, span: self.since(start) })
     }
 
     // -----------------------------------------------------------------
@@ -323,12 +331,41 @@ impl Parser {
             return Ok(Expr { kind: ExprKind::Unary(UnOp::Neg, Box::new(operand)), span: self.since(start) });
         }
         let mut e = self.primary()?;
-        while self.at(&Tok::Dot) {
-            self.bump();
-            let Tok::Name(fields) = self.bump().tok else { return Err(Error::new("expected a field name after `.`", self.since(start))) };
-            // `$e.a.b`: the lexer reads `a.b` as one word.
-            for field in fields.split('.') {
-                e = Expr { kind: ExprKind::Field(Box::new(e), field.into()), span: self.since(start) };
+        loop {
+            if self.at(&Tok::Dot) {
+                self.bump();
+                let Tok::Name(fields) = self.bump().tok else { return Err(Error::new("expected a field name after `.`", self.since(start))) };
+                // `$e.a.b`: the lexer reads `a.b` as one word.
+                for field in fields.split('.') {
+                    e = Expr { kind: ExprKind::Field(Box::new(e), field.into()), span: self.since(start) };
+                }
+            } else if self.at(&Tok::LParen) && !self.peek().space_before && matches!(e.kind, ExprKind::Var(_) | ExprKind::Field(..) | ExprKind::Apply(..)) {
+                // `$f(1, opt: "-O3")`: a call, glued to the function.
+                self.bump();
+                let (mut args, mut named) = (Vec::new(), Vec::new());
+                loop {
+                    self.skip_newlines();
+                    if self.at(&Tok::RParen) {
+                        break;
+                    }
+                    match self.peek().tok.clone() {
+                        Tok::Name(n) if self.peek_at(1).tok == Tok::Colon => {
+                            self.bump();
+                            self.bump();
+                            self.skip_newlines();
+                            named.push((n, self.expr()?));
+                        }
+                        _ => args.push(self.expr()?),
+                    }
+                    self.skip_newlines();
+                    if !self.at(&Tok::RParen) {
+                        self.expect(Tok::Comma, "`,` or `)`")?;
+                    }
+                }
+                self.bump();
+                e = Expr { kind: ExprKind::Apply(Box::new(e), args, named), span: self.since(start) };
+            } else {
+                break;
             }
         }
         Ok(e)
@@ -517,7 +554,13 @@ impl Parser {
         } else {
             None
         };
-        Ok(Param { name, ty })
+        let default = if self.at(&Tok::Eq) {
+            self.bump();
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        Ok(Param { name, ty, default })
     }
 
     fn function(&mut self) -> Result<Expr, Error> {
@@ -525,8 +568,14 @@ impl Parser {
         self.bump(); // fn
         self.expect(Tok::LParen, "`(` after `fn`")?;
         let mut params = Vec::new();
-        while !self.at(&Tok::RParen) {
+        loop {
+            // Parameters may go one per line, with a trailing comma.
+            self.skip_newlines();
+            if self.at(&Tok::RParen) {
+                break;
+            }
             params.push(self.param()?);
+            self.skip_newlines();
             if !self.at(&Tok::RParen) {
                 self.expect(Tok::Comma, "`,` or `)`")?;
             }

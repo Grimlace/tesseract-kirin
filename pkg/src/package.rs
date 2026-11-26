@@ -8,7 +8,7 @@
 //! | `version`     | string                        | optional                              |
 //! | `sources`     | list of sources               | unpacked into the build directory     |
 //! | `inputs`      | record of packages            | each one's store path as `$<field>`   |
-//! | `build`       | list of strings               | shell steps, run in order             |
+//! | `build`       | list of strings or files      | shell steps, run in order; a path is a script file |
 //! | `env`         | record of strings             | more environment for the steps        |
 //! | `description` | string                        | for people; not part of the hash      |
 //!
@@ -59,6 +59,16 @@ fn string(v: Option<&Value>, what: &str) -> Result<Option<String>, String> {
     }
 }
 
+/// A build step: shell text, or a script file (`./build.sh`) whose
+/// contents are the step, so the hash covers the script.
+fn step(v: &Value, base: &Path) -> Result<String, String> {
+    match v {
+        Value::Str(s) => Ok(s.clone()),
+        Value::Path(p) => std::fs::read_to_string(base.join(p)).map_err(|e| format!("the step {p}: {e}")),
+        other => Err(format!("a build step is text or a script file, not a {}", other.kind())),
+    }
+}
+
 /// Names that can be environment variables and path parts.
 fn check_name(name: &str, what: &str) -> Result<(), String> {
     let ok = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) && !name.starts_with('.');
@@ -106,7 +116,7 @@ impl Package {
         }
         let build = match field(fields, "build") {
             None | Some(Value::Nothing) => Vec::new(),
-            Some(Value::List(steps)) => steps.iter().map(|s| string(Some(s), "a build step").map(Option::unwrap_or_default)).collect::<Result<_, _>>().map_err(ctx)?,
+            Some(Value::List(steps)) => steps.iter().map(|s| step(s, base)).collect::<Result<_, _>>().map_err(ctx)?,
             Some(Value::Str(s)) => vec![s.clone()],
             Some(other) => return Err(ctx(format!("`build` is a list of steps, not a {}", other.kind()))),
         };

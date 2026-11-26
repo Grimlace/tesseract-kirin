@@ -1,0 +1,46 @@
+# kirin:build: functions that make packages.
+#
+#   import "kirin:build"
+#   $build.c-project(name: "hello", src: [...], toolchain: $wasi-sdk,
+#                    compile: ["src/*.c"], output: "hello.wasm")
+#
+# A builder only writes a package record: `pkg:plan` shows every step it
+# made, so nothing about a build is hidden.
+
+# A C program: compile the files matching `compile` (paths relative to the
+# unpacked sources; `exclude` takes patterns too) with the toolchain's clang,
+# in parallel, link them into `output`, and install it in $out.
+c-project :: fn(
+    name: string,
+    version: string = "",
+    description: string = "",
+    src: list<any> = [],
+    toolchain: any,
+    inputs: any = {},
+    target: string = "wasm32-wasip1",
+    compile: list<string>,
+    exclude: list<string> = [],
+    cflags: list<string> = [],
+    ldflags: list<string> = [],
+    libs: list<string> = [],
+    before: list<any> = [],
+    after: list<any> = [],
+    output: string,
+) {
+    skip :: if ($exclude | length) == 0 { "__nothing__" } else { $exclude | join "|" }
+    flags :: $cflags | join " "
+    list-sources :: "for f in {$compile | join " "}; do case \"$f\" in {$skip}) ;; *) echo \"$f\" ;; esac; done > .sources"
+    compile-all :: "mkdir -p .obj && xargs -P $JOBS -I@ sh -c '$cc/bin/clang --target={$target} {$flags} -c @ -o .obj/$(echo @ | tr / _).o' < .sources"
+    link :: "$cc/bin/clang --target={$target} {$ldflags | join " "} .obj/*.o {$libs | join " "} -o {$output}"
+    install :: "mkdir -p $out && cp {$output} $out/"
+    {
+        name: $name,
+        version: $version,
+        description: $description,
+        sources: $src,
+        inputs: $inputs with { cc: $toolchain },
+        build: $before + [$list-sources, $compile-all, $link, $install] + $after,
+    }
+}
+
+{ c-project: $c-project }
