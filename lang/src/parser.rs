@@ -8,7 +8,7 @@
 //! so `where size > 1MB` is one argument.
 
 use crate::ast::*;
-use crate::lexer::{Tok, Token, lex};
+use crate::lexer::{Piece, Tok, Token, lex};
 use crate::{Error, Span};
 use alloc::boxed::Box;
 use alloc::format;
@@ -16,7 +16,27 @@ use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-const KEYWORDS: &[&str] = &["true", "false", "none", "some", "ok", "err", "fn", "if", "else", "not", "and", "or", "record", "nothing"];
+const KEYWORDS: &[&str] = &["true", "false", "none", "some", "ok", "err", "fn", "if", "else", "not", "and", "or", "record", "nothing", "import", "with"];
+
+/// One expression from `code`, which starts at byte `at` of the whole
+/// input (for error positions): the inside of a string's `{...}`.
+fn parse_expr_at(code: &str, at: usize) -> Result<Expr, Error> {
+    let shift = |e: Error| Error::new(e.message, e.span.start + at..e.span.end + at);
+    let mut toks = lex(code).map_err(shift)?;
+    for t in &mut toks {
+        t.span = t.span.start + at..t.span.end + at;
+    }
+    let mut p = Parser { toks, pos: 0 };
+    let start = p.peek().span.start;
+    let e = match p.pipeline()? {
+        Pipeline { head: Stage::Expr(e), rest } if rest.is_empty() => e,
+        pipe => Expr { kind: ExprKind::Pipeline(Box::new(pipe)), span: p.since(start) },
+    };
+    if !p.at(&Tok::Eof) {
+        return Err(p.error_here("expected `}` after the expression"));
+    }
+    Ok(e)
+}
 
 pub fn parse(src: &str) -> Result<Block, Error> {
     let mut p = Parser { toks: lex(src)?, pos: 0 };
@@ -113,6 +133,21 @@ impl Parser {
                     _ => return Err(self.error_here("expected a path after `>`")),
                 };
                 Ok(Stmt::Nav { to: Nav::Into(to), span: self.since(start) })
+            }
+            Tok::Name(n) if n == "import" => {
+                self.bump();
+                let name = match self.peek().tok.clone() {
+                    Tok::Name(n) if !KEYWORDS.contains(&n.as_str()) => {
+                        self.bump();
+                        Some(n)
+                    }
+                    _ => None,
+                };
+                let Tok::Str(spec) = self.peek().tok.clone() else {
+                    return Err(self.error_here("expected what to import, in quotes: `import \"./file.kirin\"` or `import \"kirin:files\"`"));
+                };
+                self.bump();
+                Ok(Stmt::Import { name, spec, span: self.since(start) })
             }
             Tok::Lt => {
                 let mut levels = 0;
@@ -231,6 +266,7 @@ impl Parser {
     fn binop_at(&self, n: usize) -> Option<(BinOp, u8)> {
         let t = self.peek_at(n);
         Some(match &t.tok {
+            Tok::Name(s) if s == "with" => (BinOp::With, 3),
             Tok::Name(s) if s == "or" => (BinOp::Or, 1),
             Tok::Name(s) if s == "and" => (BinOp::And, 2),
             Tok::EqEq => (BinOp::Eq, 4),
@@ -289,8 +325,11 @@ impl Parser {
         let mut e = self.primary()?;
         while self.at(&Tok::Dot) {
             self.bump();
-            let Tok::Name(field) = self.bump().tok else { return Err(Error::new("expected a field name after `.`", self.since(start))) };
-            e = Expr { kind: ExprKind::Field(Box::new(e), field), span: self.since(start) };
+            let Tok::Name(fields) = self.bump().tok else { return Err(Error::new("expected a field name after `.`", self.since(start))) };
+            // `$e.a.b`: the lexer reads `a.b` as one word.
+            for field in fields.split('.') {
+                e = Expr { kind: ExprKind::Field(Box::new(e), field.into()), span: self.since(start) };
+            }
         }
         Ok(e)
     }
@@ -307,6 +346,17 @@ impl Parser {
             Tok::Size(v) => lit(self, ExprKind::Size(v)),
             Tok::Duration(v) => lit(self, ExprKind::Duration(v)),
             Tok::Str(s) => lit(self, ExprKind::Str(s)),
+            Tok::Var(v) => lit(self, ExprKind::Var(v)),
+            Tok::Interp(pieces) => {
+                let mut parts = Vec::new();
+                for piece in pieces {
+                    match piece {
+                        Piece::Text(t) => parts.push(Part::Text(t)),
+                        Piece::Code(code, at) => parts.push(Part::Code(parse_expr_at(&code, at)?)),
+                    }
+                }
+                lit(self, ExprKind::Interp(parts))
+            }
             Tok::Path(p) => lit(self, ExprKind::Path(p)),
             Tok::Case(c) => lit(self, ExprKind::Case(c)),
             Tok::Name(n) => match n.as_str() {
@@ -337,7 +387,7 @@ impl Parser {
                 _ if n.contains(':') => Err(self.error_here(format!(
                     "`{n}` is a command; commands start a statement or follow `|` (wrap it in `( )` to use its value)"
                 ))),
-                _ => lit(self, ExprKind::Name(n)),
+                _ => lit(self, ExprKind::Word(n)),
             },
             Tok::LParen => {
                 self.bump();

@@ -37,6 +37,12 @@ pub trait Host {
 
     fn navigate(&mut self, to: Navigation) -> core::result::Result<(), String>;
 
+    /// The value of an import: a file (`"./x.kirin"`, relative to the
+    /// importing file) or a module of the standard library (`"kirin:x"`).
+    fn import(&mut self, spec: &str) -> core::result::Result<Value, String> {
+        Err(alloc::format!("can't import `{spec}` here"))
+    }
+
     /// Whether `name` is one of the host's commands (for error hints).
     fn is_command(&self, name: &str) -> bool {
         let _ = name;
@@ -146,6 +152,15 @@ impl<H: Host> Interpreter<H> {
                     },
                 };
                 result.map_err(|m| Error::new(m, span.clone()))?;
+                Ok(Value::Nothing)
+            }
+            Stmt::Import { name, spec, span } => {
+                let value = self.host.import(spec).map_err(|m| Error::new(m, span.clone()))?;
+                let name = match name {
+                    Some(n) => n.clone(),
+                    None => import_name(spec),
+                };
+                self.declare(&name, Binding { value, mutable: false, ty: None }, span)?;
                 Ok(Value::Nothing)
             }
             Stmt::Pipeline(p) => self.pipeline(p),
@@ -279,7 +294,16 @@ impl<H: Host> Interpreter<H> {
                 let key = arg(0).ok_or_else(|| err("`sort-by` needs a key: `sort-by size`".into()))?;
                 let mut keyed = Vec::new();
                 for row in list(input)? {
-                    keyed.push((self.in_row(&row, key)?, row));
+                    // `sort-by size`: a bare word names a field.
+                    let k = match (&key.kind, &row) {
+                        (ExprKind::Word(field), Value::Record(fields)) => fields
+                            .iter()
+                            .find(|(n, _)| n == field)
+                            .map(|(_, v)| v.clone())
+                            .ok_or_else(|| err(format!("a row has no field `{field}`")))?,
+                        _ => self.in_row(&row, key)?,
+                    };
+                    keyed.push((k, row));
                 }
                 let mut failure = None;
                 keyed.sort_by(|(a, _), (b, _)| {
@@ -360,13 +384,24 @@ impl<H: Host> Interpreter<H> {
             ExprKind::Str(s) => Value::Str(s.clone()),
             ExprKind::Path(p) => Value::Path(p.clone()),
             ExprKind::Case(c) => Value::Case(c.clone()),
-            ExprKind::Name(n) => match self.lookup(n) {
+            ExprKind::Var(n) => match self.lookup(n) {
                 Some(b) => b.value.clone(),
-                None if short::expand(n).is_some() || BUILTINS.contains(&n.as_str()) || self.host.is_command(n) => {
-                    return Err(err(format!("`{n}` is a command; to use its result here, wrap it: `({n} ...)`")));
-                }
-                None => return Err(err(format!("unknown name `{n}`; a string needs quotes (\"{n}\"), a path a slash (./{n})"))),
+                None => return Err(err(format!("`${n}` isn't declared (declare it with `{n} :: ...`)"))),
             },
+            ExprKind::Word(w) => Value::Str(w.clone()),
+            ExprKind::Interp(parts) => {
+                let mut out = String::new();
+                for part in parts {
+                    match part {
+                        Part::Text(t) => out.push_str(t),
+                        Part::Code(e) => match self.expr(e)? {
+                            Value::Str(s) | Value::Path(s) => out.push_str(&s),
+                            v => out.push_str(&crate::value::show(&v)),
+                        },
+                    }
+                }
+                Value::Str(out)
+            }
             ExprKind::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for i in items {
@@ -533,6 +568,13 @@ fn field_of(base: &Value, field: &str) -> core::result::Result<Value, String> {
     }
 }
 
+/// The name an import binds when it isn't given one: `"kirin:files"` →
+/// `files`, `"./pkgs/wasi-sdk.kirin"` → `wasi-sdk`.
+pub fn import_name(spec: &str) -> String {
+    let last = spec.rsplit(['/', ':']).next().unwrap_or(spec);
+    last.strip_suffix(".kirin").unwrap_or(last).into()
+}
+
 fn binary(op: BinOp, a: Value, b: Value) -> core::result::Result<Value, String> {
     use Value::*;
     let overflow = || "arithmetic overflow".to_string();
@@ -550,8 +592,23 @@ fn binary(op: BinOp, a: Value, b: Value) -> core::result::Result<Value, String> 
         BinOp::Ge => ">=",
         BinOp::And => "and",
         BinOp::Or => "or",
+        BinOp::With => "with",
     };
     let cant = |a: &Value, b: &Value| format!("can't apply `{symbol}` to a {} and a {}", a.kind(), b.kind());
+    if op == BinOp::With {
+        return match (a, b) {
+            (Record(mut base), Record(changes)) => {
+                for (k, v) in changes {
+                    match base.iter_mut().find(|(n, _)| *n == k) {
+                        Some(slot) => slot.1 = v,
+                        None => base.push((k, v)),
+                    }
+                }
+                Ok(Record(base))
+            }
+            (a, b) => Err(cant(&a, &b)),
+        };
+    }
     match op {
         BinOp::Eq => return Ok(Bool(a == b)),
         BinOp::Ne => return Ok(Bool(a != b)),

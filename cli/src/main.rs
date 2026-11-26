@@ -9,13 +9,13 @@
 //! - `find:text "pattern" [dir]`, `find:file "pattern" [dir]`,
 //!   `find:all "pattern" [dir]` (`fd:...`);
 //! - `> path`, `<`, `<<<` to move around; Ctrl-D to leave;
-//! - `load "file.kirin"`: another file's value (package files use it);
+//! - `import "./file.kirin"` (binds `$file`): another file's value;
 //! - packages (`kirin-pkg`, the store in `$KIRIN_STORE` or
-//!   `~/.local/share/kirin`): `pkg:plan p`, `pkg:build p` (or
-//!   `p | pkg:build`), `pkg:install p`, `pkg:uninstall "name"`,
+//!   `~/.local/share/kirin`): `pkg:plan $p`, `pkg:build $p` (or
+//!   `$p | pkg:build`), `pkg:install p`, `pkg:uninstall "name"`,
 //!   `pkg:installed`, `pkg:generations`, `pkg:rollback`, `pkg:store`,
-//!   `pkg:gc`. Installing goes to the profile `default`, or `--profile`
-//!   … as the second argument: `pkg:install p "os"`.
+//!   `pkg:gc`. Installing goes to the profile `default`, or the one given
+//!   as the second argument: `pkg:install $p os`.
 //!
 //! Run a file instead of the prompt with `kirin script.kirin`.
 
@@ -23,6 +23,11 @@ use kirin::{Host, Interpreter, Navigation, Value, show};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+thread_local! {
+    /// Imports already evaluated, by path and content.
+    static IMPORTS: std::cell::RefCell<std::collections::HashMap<(PathBuf, String), Value>> = Default::default();
+}
 
 struct HostFs {
     cwd: PathBuf,
@@ -162,16 +167,24 @@ impl HostFs {
 }
 
 impl HostFs {
-    /// `load "file.kirin"`: the value of another file (its last line),
-    /// evaluated on its own, with paths in it relative to it. How package
-    /// files use each other.
-    fn load(&self, args: &[Value]) -> Result<Value, String> {
-        let Some(Value::Str(p) | Value::Path(p)) = args.first() else { return Err("`load` needs a file: load \"wasi-sdk.kirin\"".into()) };
-        let path = if Path::new(p).is_absolute() { PathBuf::from(p) } else { self.base.join(p) };
+    /// `import "./file.kirin"`: the value of another file (its last line),
+    /// evaluated on its own, with paths in it relative to it. Cached by the
+    /// file's content, so importing the same file twice evaluates it once.
+    fn import_file(&mut self, spec: &str) -> Result<Value, String> {
+        if let Some(module) = spec.strip_prefix("kirin:") {
+            return Err(format!("there's no standard module `{module}` yet"));
+        }
+        let path = if Path::new(spec).is_absolute() { PathBuf::from(spec) } else { self.base.join(spec) };
         let src = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let key = (path.clone(), src.clone());
+        if let Some(v) = IMPORTS.with(|c| c.borrow().get(&key).cloned()) {
+            return Ok(v);
+        }
         let base = path.parent().map(Path::to_path_buf).unwrap_or_else(|| self.base.clone());
         let mut k = Interpreter::new(HostFs { cwd: self.cwd.clone(), home: self.home.clone(), base });
-        k.run(&src).map_err(|e| format!("in {}:\n{}", path.display(), e.render(&src)))
+        let v = k.run(&src).map_err(|e| format!("in {}:\n{}", path.display(), e.render(&src)))?;
+        IMPORTS.with(|c| c.borrow_mut().insert(key, v.clone()));
+        Ok(v)
     }
 
     /// A `pkg:` command.
@@ -182,7 +195,7 @@ impl HostFs {
             v => (Some(v), args),
         };
         let pkg = || -> Result<kirin_pkg::Package, String> {
-            kirin_pkg::Package::from_value(value.as_ref().ok_or(format!("`{name}` needs a package: {name} p, or p | {name}"))?, &self.base)
+            kirin_pkg::Package::from_value(value.as_ref().ok_or(format!("`{name}` needs a package: {name} $p, or $p | {name}"))?, &self.base)
         };
         let profile = match rest.first() {
             Some(Value::Str(p)) => p.clone(),
@@ -215,7 +228,7 @@ impl HostFs {
                     };
                     store.uninstall(&profile, n).map(|g| Value::Str(format!("removed {n} from {profile} (generation {g})")))
                 }
-                _ => Err("`pkg:uninstall` needs the package's name: pkg:uninstall \"doom\"".into()),
+                _ => Err("`pkg:uninstall` needs the package's name: pkg:uninstall doom".into()),
             },
             "pkg:installed" => {
                 let profile = match args.first() {
@@ -264,9 +277,6 @@ impl Host for HostFs {
         if PKG_COMMANDS.contains(&name) {
             return Some(self.package(name, input, &args));
         }
-        if name == "load" {
-            return Some(self.load(&args));
-        }
         let pattern = |i: usize| match args.get(i) {
             Some(Value::Str(s)) => Ok(s.clone()),
             _ => Err(format!("`{name}` needs a pattern string: {name} \"TODO\"")),
@@ -285,8 +295,12 @@ impl Host for HostFs {
         })
     }
 
+    fn import(&mut self, spec: &str) -> Result<Value, String> {
+        self.import_file(spec)
+    }
+
     fn is_command(&self, name: &str) -> bool {
-        matches!(name, "list" | "here" | "read" | "load" | "find:text" | "find:file" | "find:all") || PKG_COMMANDS.contains(&name)
+        matches!(name, "list" | "here" | "read" | "find:text" | "find:file" | "find:all") || PKG_COMMANDS.contains(&name)
     }
 
     fn navigate(&mut self, to: Navigation) -> Result<(), String> {

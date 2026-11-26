@@ -94,7 +94,7 @@ fn fails(shell: &mut Interpreter<Shell>, src: &str, needle: &str) {
 fn methods_are_commands() {
     let (mut sh, _) = shell(41);
     assert_eq!(text(&mut sh, "rng:next-u64"), "42");
-    assert_eq!(text(&mut sh, "n := rng:next-u64\nn + 1"), "44");
+    assert_eq!(text(&mut sh, "n := rng:next-u64\n$n + 1"), "44");
     // `ok` gives its value.
     assert_eq!(text(&mut sh, "rng:fill 3"), "[0, 1, 2]");
     assert_eq!(text(&mut sh, "rng:fill 3 | length"), "3");
@@ -138,7 +138,7 @@ fn records_enums_and_times_round_trip() {
 
     // Instants come back as durations since boot.
     assert_eq!(text(&mut sh, "(log:recent 10 | first).at"), "1500ms");
-    assert_eq!(text(&mut sh, "log:recent 10 | where it.entry.level == .warn | length"), "1");
+    assert_eq!(text(&mut sh, "log:recent 10 | where $it.entry.level == .warn | length"), "1");
     assert_eq!(text(&mut sh, "(log:recent 1 | first).entry.message"), "\"hi\"");
     assert_eq!(text(&mut sh, "(log:recent 2 | first).entry.fields"), r#"[["volume", "usb0"]]"#);
 }

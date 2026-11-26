@@ -73,11 +73,11 @@ fn builds_once_and_links_inputs() {
         app :: {{
             name: "app",
             description: "uses the tool",
-            inputs: {{ tool: tool }},
+            inputs: {{ tool: $tool }},
             env: {{ WHO: "kirin" }},
             build: ["mkdir $out", "greet > $out/said", "echo $WHO >> $out/said", "test -x $tool/bin/greet"],
         }}
-        app
+        $app
         "#,
         tar = tar.display()
     );

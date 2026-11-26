@@ -16,6 +16,8 @@ pub enum Stmt {
     Assign { name: String, value: Expr, span: Span },
     /// `> path` or `<<<`
     Nav { to: Nav, span: Span },
+    /// `import "./file.kirin"`, `import name "kirin:files"`: binds `$name`.
+    Import { name: Option<String>, spec: String, span: Span },
     Pipeline(Pipeline),
 }
 
@@ -53,6 +55,12 @@ pub struct Expr {
     pub span: Span,
 }
 
+#[derive(Clone, Debug)]
+pub enum Part {
+    Text(String),
+    Code(Expr),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinOp {
     Add,
@@ -68,6 +76,8 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    /// `record with { field: value }`: a copy with fields replaced or added.
+    With,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +97,12 @@ pub enum ExprKind {
     Str(String),
     Path(String),
     Case(String),
-    Name(String),
+    /// `$name`
+    Var(String),
+    /// A bare word: text (`notas.txt`, `home`).
+    Word(String),
+    /// `"text {expression} text"`
+    Interp(Vec<Part>),
     List(Vec<Expr>),
     Record(Vec<(String, Expr)>),
     /// `some(x)`, `ok(x)`, `err(x)`; `none` is `Variant("none", None)`.

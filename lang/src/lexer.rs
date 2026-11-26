@@ -26,6 +26,10 @@ pub enum Tok {
     /// Nanoseconds.
     Duration(i64),
     Str(String),
+    /// A string with `{expression}` parts.
+    Interp(Vec<Piece>),
+    /// `$name`
+    Var(String),
     Path(String),
     /// `.warn`
     Case(String),
@@ -61,6 +65,14 @@ pub enum Tok {
     Eof,
 }
 
+/// Part of an interpolated string.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Piece {
+    Text(String),
+    /// Source of an expression, and where it starts in the whole input.
+    Code(String, usize),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Token {
     pub tok: Tok,
@@ -80,6 +92,8 @@ impl Tok {
                 | Tok::Size(_)
                 | Tok::Duration(_)
                 | Tok::Str(_)
+                | Tok::Interp(_)
+                | Tok::Var(_)
                 | Tok::Path(_)
                 | Tok::Case(_)
                 | Tok::RParen
@@ -200,7 +214,16 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     Tok::Newline
                 }
-                '"' => Tok::Str(self.string()?),
+                '"' => self.string()?,
+                'r' if self.peek2() == Some('"') => {
+                    self.bump();
+                    Tok::Str(self.raw_string()?)
+                }
+                '$' if self.peek2().is_some_and(is_name_start) => {
+                    self.bump();
+                    Tok::Var(self.take_while(|c| is_name_char(c) || c == '-').to_string())
+                }
+                '$' => return Err(self.error(start, "`$` starts a variable: `$name`")),
                 c if c.is_ascii_digit() => self.number()?,
                 c if is_name_start(c) => self.word(),
                 '/' if self.peek2().is_some_and(|n| !n.is_whitespace() && n != '=') => {
@@ -230,10 +253,17 @@ impl<'a> Lexer<'a> {
         Ok(self.out)
     }
 
-    /// A name, a `name:variant` command, or a relative path `a/b`.
+    /// A name, a `name:variant` command, a word with dots (`notas.txt`), or
+    /// a relative path `a/b`.
     fn word(&mut self) -> Tok {
         let start = self.pos;
         self.take_while(|c| is_name_char(c) || c == '-');
+        // `notas.txt`, `v1.2`: a dot glued between word characters. (Field
+        // access is on variables, `$x.field`, so a bare word has none.)
+        while self.peek() == Some('.') && self.peek2().is_some_and(|c| is_name_char(c) || c == '-') {
+            self.bump();
+            self.take_while(|c| is_name_char(c) || c == '-');
+        }
         // `find:text`: a colon glued to two words.
         if self.peek() == Some(':') && self.peek2().is_some_and(is_name_start) {
             self.bump();
@@ -281,14 +311,57 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn string(&mut self) -> Result<String, Error> {
+    /// `"..."`: escapes, `{expression}` parts, `{{` and `}}` for braces.
+    fn string(&mut self) -> Result<Tok, Error> {
         let start = self.pos;
         self.bump(); // opening quote
+        let mut pieces = Vec::new();
         let mut s = String::new();
         loop {
             let c = self.bump().ok_or_else(|| self.error(start, "unterminated string"))?;
             match c {
-                '"' => return Ok(s),
+                '"' => break,
+                '{' if self.peek() == Some('{') => {
+                    self.bump();
+                    s.push('{');
+                }
+                '}' if self.peek() == Some('}') => {
+                    self.bump();
+                    s.push('}');
+                }
+                '}' => return Err(self.error(self.pos - 1, "a lone `}` in a string: write `}}`")),
+                '{' => {
+                    // The expression, up to the matching brace (strings in it
+                    // may hold braces).
+                    let code_start = self.pos;
+                    let mut depth = 1;
+                    let mut in_string = false;
+                    loop {
+                        let c = self.bump().ok_or_else(|| self.error(code_start - 1, "unterminated `{` in a string"))?;
+                        match c {
+                            '\\' if in_string => {
+                                self.bump();
+                            }
+                            '"' => in_string = !in_string,
+                            '{' if !in_string => depth += 1,
+                            '}' if !in_string => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let code = self.src[code_start..self.pos - 1].to_string();
+                    if code.trim().is_empty() {
+                        return Err(self.error(code_start - 1, "an empty `{}` in a string: write `{{}}` for braces"));
+                    }
+                    if !s.is_empty() {
+                        pieces.push(Piece::Text(core::mem::take(&mut s)));
+                    }
+                    pieces.push(Piece::Code(code, code_start));
+                }
                 '\\' => {
                     let e = self.bump().ok_or_else(|| self.error(start, "unterminated string"))?;
                     s.push(match e {
@@ -312,6 +385,25 @@ impl<'a> Lexer<'a> {
                 c => s.push(c),
             }
         }
+        if pieces.is_empty() {
+            return Ok(Tok::Str(s));
+        }
+        if !s.is_empty() {
+            pieces.push(Piece::Text(s));
+        }
+        Ok(Tok::Interp(pieces))
+    }
+
+    /// `r"..."`: exactly what's between the quotes (no escapes, no
+    /// interpolation).
+    fn raw_string(&mut self) -> Result<String, Error> {
+        let start = self.pos;
+        self.bump(); // opening quote
+        let text = self.take_while(|c| c != '"').to_string();
+        if self.bump() != Some('"') {
+            return Err(self.error(start, "unterminated raw string"));
+        }
+        Ok(text)
     }
 
     fn symbol(&mut self, start: usize) -> Result<Tok, Error> {
