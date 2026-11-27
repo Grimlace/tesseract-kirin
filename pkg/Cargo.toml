@@ -2,10 +2,20 @@
 name = "kirin-pkg"
 version = "0.0.0"
 edition = "2024"
-description = "Kirin packages: derivations from Kirin values, a hash-addressed store, and the builder (host-side until the OS has networking and a filesystem)."
+description = "Kirin packages: derivations from Kirin values, a hash-addressed store, and the builder (on the development machine and on the OS)."
 license = "MIT OR Apache-2.0"
 
 [dependencies]
 kirin = { path = "../lang" }
 blake3 = "1"
 sha2 = "0.10"
+
+# On the OS (built with its std): the fetch service through rt, unpacking
+# in Rust, and BLAKE3 without C or assembly.
+[target.'cfg(target_os = "tesseract")'.dependencies]
+rt = { path = "../../userspace/rt", features = ["std"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+blake3 = { version = "1", features = ["pure"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("tesseract"))'] }

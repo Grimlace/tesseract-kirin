@@ -25,12 +25,14 @@
 //!   generations pointing into the store, so going back is switching a
 //!   link.
 //!
-//! This builder runs on the development machine for now (it uses `curl`,
-//! `tar` and `sh`): the OS has no network or disk yet. The package format
-//! and hashing don't depend on that, and will move into the OS unchanged.
+//! The builder runs on the development machine (with `curl`, `tar` and
+//! `sh`) and on the OS, built with its std (the `fetch` service, tar and
+//! gzip in Rust, and a small step runner, as there's no shell yet): see
+//! `platform`. The package format and hashing are the same on both.
 
 pub mod base32;
 pub mod package;
+mod platform;
 pub mod store;
 
 pub use package::{Package, Source};

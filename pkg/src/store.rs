@@ -11,18 +11,18 @@
 //!
 //! An output exists exactly when its build finished: while building, a
 //! marker sits next to it, and a failed or interrupted build is removed.
-//! Steps run with `sh -eu`, in the unpacked sources, with an environment
-//! made from scratch: `$out`, one variable per input (its store path), the
+//! Steps run in the unpacked sources (`sh -eu` on the development machine,
+//! the step runner on the OS: `platform`), with an environment made from
+//! scratch: `$out`, one variable per input (its store path), the
 //! package's `env`, and a `PATH` of the inputs' `bin` folders before the
 //! machine's own (not sandboxed yet: host tools are reachable).
 
 use crate::package::{Origin, Package, Source};
+use crate::platform::{self, remove_tree, set_read_only};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 pub struct Store {
     pub root: PathBuf,
@@ -111,15 +111,9 @@ impl Store {
         }
         say(&format!("fetching {url}"));
         let partial = cached.with_extension("part");
-        let status = Command::new("curl")
-            .args(["--fail", "--location", "--silent", "--show-error", "--retry", "2", "--output"])
-            .arg(&partial)
-            .arg(url)
-            .status()
-            .map_err(io_err("curl"))?;
-        if !status.success() {
+        if let Err(e) = platform::fetch(url, &partial) {
             let _ = fs::remove_file(&partial);
-            return Err(format!("couldn't fetch {url}"));
+            return Err(e);
         }
         let got = sha256_file(&partial).map_err(io_err(partial.display()))?;
         if got != sha256 {
@@ -150,19 +144,7 @@ impl Store {
         }
         let tmp = build.join(format!("unpack-{n}"));
         fs::create_dir_all(&tmp).map_err(io_err(tmp.display()))?;
-        let mut cmd = if name.ends_with(".zip") {
-            let mut c = Command::new("unzip");
-            c.arg("-q").arg(file).arg("-d").arg(&tmp);
-            c
-        } else {
-            let mut c = Command::new("tar");
-            c.arg("-xf").arg(file).arg("-C").arg(&tmp);
-            c
-        };
-        let out = cmd.output().map_err(io_err("unpack"))?;
-        if !out.status.success() {
-            return Err(format!("couldn't unpack {name}: {}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
+        platform::unpack(file, &name, &tmp)?;
         // An archive of one folder (`hello-1.0/…`): its contents.
         let entries: Vec<_> = fs::read_dir(&tmp).map_err(io_err(tmp.display()))?.flatten().collect();
         let top = if entries.len() == 1 && entries[0].path().is_dir() { entries[0].path() } else { tmp.clone() };
@@ -217,33 +199,23 @@ impl Store {
         let mut path_var: Vec<String> = p.inputs.iter().map(|(_, i)| self.path_of(i).join("bin").display().to_string()).collect();
         path_var.push(std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()));
         let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let mut env: Vec<(String, String)> = vec![
+            ("PATH".into(), path_var.join(":")),
+            ("out".into(), out.display().to_string()),
+            ("HOME".into(), build.join("home").display().to_string()),
+            ("TMPDIR".into(), build.join("tmp").display().to_string()),
+            ("JOBS".into(), jobs.to_string()),
+            ("SOURCE_DATE_EPOCH".into(), "1".into()),
+            ("LANG".into(), "C".into()),
+        ];
+        for (n, input) in &p.inputs {
+            env.push((n.clone(), self.path_of(input).display().to_string()));
+        }
+        env.extend(p.env.iter().cloned());
         for (i, step) in p.build.iter().enumerate() {
             say(&format!("  [{}/{}] {}", i + 1, p.build.len(), step.lines().next().unwrap_or("")));
             let _ = writeln!(log, "$ {step}");
-            let log_out = log.try_clone().map_err(io_err("log"))?;
-            let log_err = log.try_clone().map_err(io_err("log"))?;
-            let mut cmd = Command::new("sh");
-            cmd.args(["-euc", step])
-                .current_dir(&src)
-                .env_clear()
-                .env("PATH", path_var.join(":"))
-                .env("out", out)
-                .env("HOME", build.join("home"))
-                .env("TMPDIR", build.join("tmp"))
-                .env("JOBS", jobs.to_string())
-                .env("SOURCE_DATE_EPOCH", "1")
-                .env("LANG", "C")
-                .stdin(Stdio::null())
-                .stdout(log_out)
-                .stderr(log_err);
-            for (n, input) in &p.inputs {
-                cmd.env(n, self.path_of(input));
-            }
-            for (n, v) in &p.env {
-                cmd.env(n, v);
-            }
-            let status = cmd.status().map_err(io_err("sh"))?;
-            if !status.success() {
+            if let Err(status) = platform::run(&platform::Step { text: step, dir: &src, env: &env }, &log) {
                 let text = fs::read_to_string(&log_path).unwrap_or_default();
                 let tail: Vec<&str> = text.lines().rev().take(25).collect();
                 let tail: Vec<&str> = tail.into_iter().rev().collect();
@@ -311,7 +283,7 @@ impl Store {
         let dir = self.root.join("profiles").join(format!("{profile}-{number}"));
         fs::create_dir_all(&dir).map_err(io_err(dir.display()))?;
         for p in packages {
-            std::os::unix::fs::symlink(Path::new("../../store").join(&p.store_name), dir.join(&p.name)).map_err(io_err(&p.name))?;
+            platform::symlink(&Path::new("../../store").join(&p.store_name), &dir.join(&p.name)).map_err(io_err(&p.name))?;
         }
         self.point(profile, number)?;
         Ok(number)
@@ -321,7 +293,7 @@ impl Store {
         let link = self.profile_link(profile);
         let tmp = link.with_extension("new");
         let _ = fs::remove_file(&tmp);
-        std::os::unix::fs::symlink(format!("{profile}-{number}"), &tmp).map_err(io_err(tmp.display()))?;
+        platform::symlink(Path::new(&format!("{profile}-{number}")), &tmp).map_err(io_err(tmp.display()))?;
         fs::rename(&tmp, &link).map_err(io_err(link.display()))
     }
 
@@ -410,42 +382,14 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
             fs::create_dir_all(&target)?;
             copy_tree(&e.path(), &target)?;
         } else if t.is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(e.path())?, &target)?;
+            platform::symlink(&fs::read_link(e.path())?, &target)?;
         } else {
             fs::copy(e.path(), &target)?;
             // Sources come out writable, whatever their origin was.
-            let mode = fs::metadata(&target)?.permissions().mode() | 0o200;
-            fs::set_permissions(&target, fs::Permissions::from_mode(mode))?;
+            platform::make_writable(&target)?;
         }
     }
     Ok(())
-}
-
-fn walk_modes(path: &Path, f: &dyn Fn(u32) -> u32) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        return Ok(());
-    }
-    if meta.is_dir() {
-        // Writable first so the walk can go in; the dir itself last.
-        fs::set_permissions(path, fs::Permissions::from_mode(meta.permissions().mode() | 0o700))?;
-        for e in fs::read_dir(path)? {
-            walk_modes(&e?.path(), f)?;
-        }
-    }
-    fs::set_permissions(path, fs::Permissions::from_mode(f(meta.permissions().mode() | if meta.is_dir() { 0o700 } else { 0 })))
-}
-
-fn set_read_only(path: &Path) -> io::Result<()> {
-    walk_modes(path, &|m| m & !0o222)
-}
-
-fn remove_tree(path: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(path).is_err() {
-        return Ok(());
-    }
-    walk_modes(path, &|m| m | 0o200)?;
-    if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) }
 }
 
 fn tree_size(path: &Path) -> u64 {

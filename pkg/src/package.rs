@@ -258,8 +258,7 @@ pub fn hash_path(path: &Path) -> std::io::Result<String> {
             let target = std::fs::read_link(path)?;
             h.update(format!("link {} {}\n", quote(name), quote(&target.to_string_lossy())).as_bytes());
         } else {
-            use std::os::unix::fs::PermissionsExt;
-            let exec = meta.permissions().mode() & 0o111 != 0;
+            let exec = crate::platform::is_executable(&meta);
             h.update(format!("file {} {exec} {}\n", quote(name), meta.len()).as_bytes());
             h.update(&std::fs::read(path)?);
         }
