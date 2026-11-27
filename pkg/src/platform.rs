@@ -4,7 +4,8 @@
 //! - On the development machine (Unix): `curl`, `tar`/`unzip`, `sh -eu`,
 //!   and Unix modes (outputs are made read-only).
 //! - On Tesseract: the `fetch` service (through `rt`), tar and gzip in
-//!   Rust, and a small step runner instead of a shell (there is none yet):
+//!   Rust, and shell steps with `bash -eu` (brush), or without it a small
+//!   runner:
 //!   commands joined by `&&` or new lines, words with `'…'` and `"…"`,
 //!   `$name` and `${name}` from the build's variables, and the built-ins
 //!   `cd`, `mkdir [-p]`, `cp [-r]` and `echo`; any other word is a program,
@@ -358,8 +359,29 @@ mod imp {
         fs::copy(from, to).map(drop)
     }
 
-    /// Run a step's commands in turn; the first failure ends it.
+    /// Run a shell step: with `bash -eu` (brush, on the OS) when there's
+    /// one, else in the small runner below.
     pub fn run(step: &Step, log: &fs::File) -> Result<(), String> {
+        let mut cmd = Command::new("bash");
+        cmd.args(["-euc", step.text]).current_dir(step.dir).env_clear().stdin(Stdio::null());
+        for (n, v) in step.env {
+            cmd.env(n, v);
+        }
+        match cmd.output() {
+            Ok(out) => {
+                let mut log = log;
+                let _ = log.write_all(&out.stdout);
+                let _ = log.write_all(&out.stderr);
+                if out.status.success() { Ok(()) } else { Err(format!("{}", out.status)) }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => run_simply(step, log),
+            Err(e) => Err(format!("bash: {e}")),
+        }
+    }
+
+    /// Run a step's commands in turn, without a shell; the first failure
+    /// ends it.
+    fn run_simply(step: &Step, log: &fs::File) -> Result<(), String> {
         let mut log = log;
         let mut dir = step.dir.to_path_buf();
         let commands = step.text.lines().flat_map(|l| l.split("&&")).map(str::trim).filter(|c| !c.is_empty() && !c.starts_with('#'));
