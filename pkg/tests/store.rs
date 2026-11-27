@@ -149,3 +149,78 @@ fn profiles_have_generations_and_garbage_is_collected() {
     assert_eq!(store.list().unwrap().len(), 3);
     assert!(store.uninstall("default", "nope").is_err());
 }
+
+#[test]
+fn kirin_steps_build_without_a_shell() {
+    let dir = scratch("kirin-steps");
+    let store = Store::open(dir.join("root")).unwrap();
+    fs::create_dir_all(dir.join("src/sub")).unwrap();
+    fs::write(dir.join("src/a.txt"), "a").unwrap();
+    fs::write(dir.join("src/sub/b.txt"), "b").unwrap();
+    fs::write(dir.join("src/skip.md"), "no").unwrap();
+    let src = |greeting: &str| {
+        format!(
+            r#"word :: "{greeting}"
+{{
+    name: "kirin-built",
+    version: "1",
+    sources: [{{ path: "./src" }}],
+    build: {{
+        mkdir $out/share
+        files :: glob "**/*.txt"
+        copy $files $out/share
+        said :: echo $word from a program
+        write $out/said "{{$said}}, built in {{$src}}"
+        > sub
+        copy b.txt $out/from-sub.txt
+    }},
+}}"#
+        )
+    };
+    let p = package(&src("hello"), &dir);
+    // The block's text and what it uses from outside are in the derivation.
+    assert!(p.derivation().contains("\nstep-kirin "), "{}", p.derivation());
+    assert!(p.derivation().contains("\n  uses word 5:hello\n"), "{}", p.derivation());
+    let out = store.realize(&p, &mut quiet()).unwrap_or_else(|e| panic!("{e}")).path;
+    let mut shared: Vec<String> = fs::read_dir(out.join("share")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    shared.sort();
+    assert_eq!(shared, ["a.txt", "b.txt"]);
+    let said = fs::read_to_string(out.join("said")).unwrap();
+    assert!(said.starts_with("hello from a program, built in ") && said.ends_with("/src"), "{said}");
+    assert_eq!(fs::read_to_string(out.join("from-sub.txt")).unwrap(), "b");
+    // What the block uses changes the output's name.
+    assert_ne!(package(&src("bye"), &dir).store_name(), p.store_name());
+
+    // A failing program fails the build, and says so.
+    let bad = package(r#"{ name: "fails", sources: [], build: { mkdir $out; run false } }"#, &dir);
+    let e = store.realize(&bad, &mut quiet()).unwrap_err();
+    assert!(e.contains("`false ` failed"), "{e}");
+}
+
+#[test]
+fn the_system_store_installs_into_generations() {
+    let dir = scratch("system");
+    let root = dir.join("root");
+    // A profile from before generations: a directory of files.
+    fs::create_dir_all(root.join("store/0123456789abcdfghijklmnpqrsvwxyz-old-1")).unwrap();
+    fs::create_dir_all(root.join("system/profile")).unwrap();
+    fs::write(root.join("system/profile/old"), "/store/0123456789abcdfghijklmnpqrsvwxyz-old-1").unwrap();
+    let store = Store::system(&root).unwrap();
+    // It became generation 1, and `/system/profile` is a link to it.
+    assert_eq!(fs::read_link(root.join("system/profile")).unwrap(), Path::new("profiles/os-1"));
+    assert!(root.join("system/profile/old").is_dir(), "the old package is reached through the links");
+
+    let p = package(r#"{ name: "tool", version: "1", sources: [], build: { mkdir $out; write $out/said "made on the system store" } }"#, &dir);
+    store.install("os", &p, &mut quiet()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(fs::read_to_string(root.join("store").join(p.store_name()).join("said")).unwrap(), "made on the system store");
+    assert_eq!(fs::read_to_string(root.join("system/profile/tool/said")).unwrap(), "made on the system store");
+    assert!(root.join("system/kirin/drv").join(format!("{}.drv", p.store_name())).exists(), "derivations go apart from the outputs");
+    assert!(!root.join("store").join(format!("{}.drv", p.store_name())).exists());
+    let gens = store.generations("os").unwrap();
+    assert_eq!(gens.len(), 2);
+    assert!(gens[1].current && gens[1].packages.len() == 2);
+    // Back to before: the tool isn't installed, but stays in the store.
+    assert_eq!(store.rollback("os").unwrap(), 1);
+    assert!(!root.join("system/profile/tool").exists());
+    assert!(root.join("store").join(p.store_name()).exists());
+}

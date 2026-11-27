@@ -101,6 +101,8 @@ pub enum ExprKind {
     Case(String),
     /// `$name`
     Var(String),
+    /// `$out/bin`: the variable's path, joined with the rest.
+    VarPath(String, String),
     /// A bare word: text (`notas.txt`, `home`).
     Word(String),
     /// `"text {expression} text"`

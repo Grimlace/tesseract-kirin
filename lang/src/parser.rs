@@ -384,6 +384,7 @@ impl Parser {
             Tok::Duration(v) => lit(self, ExprKind::Duration(v)),
             Tok::Str(s) => lit(self, ExprKind::Str(s)),
             Tok::Var(v) => lit(self, ExprKind::Var(v)),
+            Tok::VarPath(v, rest) => lit(self, ExprKind::VarPath(v, rest)),
             Tok::Interp(pieces) => {
                 let mut parts = Vec::new();
                 for piece in pieces {

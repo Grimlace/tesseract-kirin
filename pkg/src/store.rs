@@ -1,5 +1,8 @@
 //! The store and the builder.
 //!
+//! Its own layout, under a folder (`$KIRIN_STORE`, or on the development
+//! machine `~/.local/share/kirin`):
+//!
 //! ```text
 //! <root>/store/<hash>-<name>-<version>        an output, read-only
 //! <root>/store/<hash>-<name>-<version>.drv    the derivation it came from
@@ -9,6 +12,13 @@
 //! <root>/profiles/<profile> -> <profile>-<n>   what's installed, by generation
 //! ```
 //!
+//! and the **system's** (decisions D3), on the OS (`/`): outputs in
+//! `/store`, what building needs in `/system/kirin` (`sources`, `build`,
+//! `logs`, and the derivations in `drv`: next to the outputs they'd share
+//! their hash, which the store's reference scan goes by), generations in
+//! `/system/profiles/<profile>-<n>`, and the profile `os` is
+//! `/system/profile`, which the files service reads (an app's `/app`).
+//!
 //! An output exists exactly when its build finished: while building, a
 //! marker sits next to it, and a failed or interrupted build is removed.
 //! Steps run in the unpacked sources (`sh -eu` on the development machine,
@@ -17,7 +27,7 @@
 //! package's `env`, and a `PATH` of the inputs' `bin` folders before the
 //! machine's own (not sandboxed yet: host tools are reachable).
 
-use crate::package::{Origin, Package, Source};
+use crate::package::{Origin, Package, Source, Step};
 use crate::platform::{self, remove_tree, set_read_only};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -26,6 +36,14 @@ use std::path::{Path, PathBuf};
 
 pub struct Store {
     pub root: PathBuf,
+    store: PathBuf,
+    sources: PathBuf,
+    build: PathBuf,
+    logs: PathBuf,
+    drvs: PathBuf,
+    profiles: PathBuf,
+    /// The system's layout: profile `os` is `<root>/system/profile`.
+    system: bool,
 }
 
 /// The result of realizing a package.
@@ -55,12 +73,75 @@ fn io_err(what: impl std::fmt::Display) -> impl FnOnce(io::Error) -> String {
 }
 
 impl Store {
+    /// The store in its own layout under `root`.
     pub fn open(root: impl Into<PathBuf>) -> Result<Store, String> {
         let root = root.into();
-        for d in ["store", "sources", "build", "logs", "profiles"] {
-            fs::create_dir_all(root.join(d)).map_err(io_err(root.join(d).display()))?;
+        let store = Store {
+            store: root.join("store"),
+            sources: root.join("sources"),
+            build: root.join("build"),
+            logs: root.join("logs"),
+            drvs: root.join("store"),
+            profiles: root.join("profiles"),
+            root,
+            system: false,
+        };
+        store.make_dirs()?;
+        Ok(store)
+    }
+
+    /// The system's store, the OS's own layout under `root` (`/` on it).
+    pub fn system(root: impl Into<PathBuf>) -> Result<Store, String> {
+        let root = root.into();
+        let kirin = root.join("system/kirin");
+        let store = Store {
+            store: root.join("store"),
+            sources: kirin.join("sources"),
+            build: kirin.join("build"),
+            logs: kirin.join("logs"),
+            drvs: kirin.join("drv"),
+            profiles: root.join("system/profiles"),
+            root,
+            system: true,
+        };
+        store.make_dirs()?;
+        store.migrate()?;
+        Ok(store)
+    }
+
+    /// `$KIRIN_STORE` in its own layout; else on the OS the system's
+    /// store, and on the development machine `~/.local/share/kirin`.
+    pub fn default_store() -> Result<Store, String> {
+        if std::env::var_os("KIRIN_STORE").is_none() && cfg!(target_os = "tesseract") {
+            return Store::system("/");
         }
-        Ok(Store { root })
+        Store::open(Store::default_root())
+    }
+
+    fn make_dirs(&self) -> Result<(), String> {
+        for d in [&self.store, &self.sources, &self.build, &self.logs, &self.drvs, &self.profiles] {
+            fs::create_dir_all(d).map_err(io_err(d.display()))?;
+        }
+        Ok(())
+    }
+
+    /// A system profile from before generations (`/system/profile` a
+    /// directory of files naming store paths) becomes generation 1.
+    fn migrate(&self) -> Result<(), String> {
+        let old = self.profile_link("os");
+        let Ok(meta) = fs::symlink_metadata(&old) else { return Ok(()) };
+        if !meta.is_dir() {
+            return Ok(());
+        }
+        let mut packages = Vec::new();
+        for e in fs::read_dir(&old).map_err(io_err(old.display()))?.flatten() {
+            let text = fs::read_to_string(e.path()).unwrap_or_default();
+            if let Some(store_name) = text.trim().strip_prefix("/store/") {
+                packages.push(Installed { name: e.file_name().to_string_lossy().into_owned(), store_name: store_name.into() });
+            }
+        }
+        fs::remove_dir_all(&old).map_err(io_err(old.display()))?;
+        self.switch("os", &packages).map(drop)
     }
 
     /// `$KIRIN_STORE`, or `~/.local/share/kirin`.
@@ -73,17 +154,17 @@ impl Store {
     }
 
     pub fn path_of(&self, p: &Package) -> PathBuf {
-        self.root.join("store").join(p.store_name())
+        self.store.join(p.store_name())
     }
 
     fn marker(&self, store_name: &str) -> PathBuf {
-        self.root.join("build").join(format!("{store_name}.building"))
+        self.build.join(format!("{store_name}.building"))
     }
 
     /// Whether `p` is built.
     pub fn has(&self, p: &Package) -> bool {
         let name = p.store_name();
-        self.root.join("store").join(&name).exists() && !self.marker(&name).exists()
+        self.store.join(&name).exists() && !self.marker(&name).exists()
     }
 
     /// Build `p` and whatever under it isn't built yet. `say` hears what's
@@ -105,7 +186,7 @@ impl Store {
     fn fetch(&self, url: &str, sha256: &str, say: &mut dyn FnMut(&str)) -> Result<PathBuf, String> {
         let file = url.rsplit('/').next().filter(|f| !f.is_empty()).unwrap_or("source");
         let file: String = file.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
-        let cached = self.root.join("sources").join(format!("{sha256}-{file}"));
+        let cached = self.sources.join(format!("{sha256}-{file}"));
         if cached.exists() {
             return Ok(cached);
         }
@@ -156,7 +237,7 @@ impl Store {
         let store_name = p.store_name();
         let out = self.path_of(p);
         let marker = self.marker(&store_name);
-        let build = self.root.join("build").join(p.hash());
+        let build = self.build.join(p.hash());
         // Whatever a broken build left.
         if out.exists() {
             remove_tree(&out).map_err(io_err(out.display()))?;
@@ -194,7 +275,7 @@ impl Store {
             };
             self.place(source, &file, build, n)?;
         }
-        let log_path = self.root.join("logs").join(format!("{}.log", p.store_name()));
+        let log_path = self.logs.join(format!("{}.log", p.store_name()));
         let mut log = fs::File::create(&log_path).map_err(io_err(log_path.display()))?;
         let mut path_var: Vec<String> = p.inputs.iter().map(|(_, i)| self.path_of(i).join("bin").display().to_string()).collect();
         path_var.push(std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()));
@@ -212,26 +293,36 @@ impl Store {
             env.push((n.clone(), self.path_of(input).display().to_string()));
         }
         env.extend(p.env.iter().cloned());
+        env.push(("src".into(), src.display().to_string()));
         for (i, step) in p.build.iter().enumerate() {
-            say(&format!("  [{}/{}] {}", i + 1, p.build.len(), step.lines().next().unwrap_or("")));
-            let _ = writeln!(log, "$ {step}");
-            if let Err(status) = platform::run(&platform::Step { text: step, dir: &src, env: &env }, &log) {
+            say(&format!("  [{}/{}] {}", i + 1, p.build.len(), step.summary()));
+            let result = match step {
+                Step::Shell(text) => {
+                    let _ = writeln!(log, "$ {text}");
+                    platform::run(&platform::Step { text, dir: &src, env: &env }, &log)
+                }
+                Step::Kirin { text, code, .. } => {
+                    let _ = writeln!(log, "kirin {text}");
+                    crate::steps::run(code, &src, &env, &log)
+                }
+            };
+            if let Err(status) = result {
                 let text = fs::read_to_string(&log_path).unwrap_or_default();
                 let tail: Vec<&str> = text.lines().rev().take(25).collect();
                 let tail: Vec<&str> = tail.into_iter().rev().collect();
-                return Err(format!("{}: step {} failed ({status}):\n  {step}\n\n{}\n\n(the whole log: {})", p.store_name(), i + 1, tail.join("\n"), log_path.display()));
+                return Err(format!("{}: step {} failed: {status}\n  {}\n\n{}\n\n(the whole log: {})", p.store_name(), i + 1, step.summary(), tail.join("\n"), log_path.display()));
             }
         }
         if !out.exists() {
             return Err(format!("{}: the build made nothing at $out", p.store_name()));
         }
-        fs::write(self.root.join("store").join(format!("{}.drv", p.store_name())), p.derivation()).map_err(io_err("derivation"))?;
+        fs::write(self.drvs.join(format!("{}.drv", p.store_name())), p.derivation()).map_err(io_err("derivation"))?;
         set_read_only(out).map_err(io_err(out.display()))
     }
 
     /// Everything in the store: `(store name, bytes)`.
     pub fn list(&self) -> Result<Vec<(String, u64)>, String> {
-        let dir = self.root.join("store");
+        let dir = &self.store;
         let mut out = Vec::new();
         for e in fs::read_dir(&dir).map_err(io_err(dir.display()))?.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -247,20 +338,20 @@ impl Store {
     /// Store names `store_name` was built from (its inputs), from its
     /// derivation.
     fn inputs_of(&self, store_name: &str) -> Vec<String> {
-        let drv = fs::read_to_string(self.root.join("store").join(format!("{store_name}.drv"))).unwrap_or_default();
+        let drv = fs::read_to_string(self.drvs.join(format!("{store_name}.drv"))).unwrap_or_default();
         drv.lines().filter_map(|l| l.strip_prefix("input ")).filter_map(|l| l.split(' ').nth(1)).map(str::to_string).collect()
     }
 
     fn profile_link(&self, profile: &str) -> PathBuf {
-        self.root.join("profiles").join(profile)
+        if self.system && profile == "os" { self.root.join("system/profile") } else { self.profiles.join(profile) }
     }
 
     /// A profile's generations, oldest first.
     pub fn generations(&self, profile: &str) -> Result<Vec<Generation>, String> {
-        let current = fs::read_link(self.profile_link(profile)).ok().map(|t| t.to_string_lossy().into_owned());
+        let current = fs::read_link(self.profile_link(profile)).ok().and_then(|t| t.file_name().map(|f| f.to_string_lossy().into_owned()));
         let prefix = format!("{profile}-");
         let mut out = Vec::new();
-        let dir = self.root.join("profiles");
+        let dir = &self.profiles;
         for e in fs::read_dir(&dir).map_err(io_err(dir.display()))?.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let Some(number) = name.strip_prefix(&prefix).and_then(|n| n.parse::<u32>().ok()) else { continue };
@@ -280,10 +371,12 @@ impl Store {
     /// Make a new generation from `packages` and switch to it.
     fn switch(&self, profile: &str, packages: &[Installed]) -> Result<u32, String> {
         let number = self.generations(profile)?.last().map_or(1, |g| g.number + 1);
-        let dir = self.root.join("profiles").join(format!("{profile}-{number}"));
+        let dir = self.profiles.join(format!("{profile}-{number}"));
         fs::create_dir_all(&dir).map_err(io_err(dir.display()))?;
+        // Relative, so the tree means the same wherever it's mounted.
+        let to_store = if self.system { "../../../store" } else { "../../store" };
         for p in packages {
-            platform::symlink(&Path::new("../../store").join(&p.store_name), &dir.join(&p.name)).map_err(io_err(&p.name))?;
+            platform::symlink(&Path::new(to_store).join(&p.store_name), &dir.join(&p.name)).map_err(io_err(&p.name))?;
         }
         self.point(profile, number)?;
         Ok(number)
@@ -291,10 +384,17 @@ impl Store {
 
     fn point(&self, profile: &str, number: u32) -> Result<(), String> {
         let link = self.profile_link(profile);
+        let target = if self.system && profile == "os" { format!("profiles/{profile}-{number}") } else { format!("{profile}-{number}") };
         let tmp = link.with_extension("new");
         let _ = fs::remove_file(&tmp);
-        platform::symlink(Path::new(&format!("{profile}-{number}")), &tmp).map_err(io_err(tmp.display()))?;
-        fs::rename(&tmp, &link).map_err(io_err(link.display()))
+        platform::symlink(Path::new(&target), &tmp).map_err(io_err(tmp.display()))?;
+        // Over the old link at once where renaming may replace; else (the
+        // OS's files) the old one goes first.
+        if fs::rename(&tmp, &link).is_err() {
+            let _ = fs::remove_file(&link);
+            fs::rename(&tmp, &link).map_err(io_err(link.display()))?;
+        }
+        Ok(())
     }
 
     /// What `profile` has now.
@@ -335,7 +435,7 @@ impl Store {
     /// they were built from). Returns what was removed.
     pub fn collect_garbage(&self) -> Result<Vec<String>, String> {
         let mut live: Vec<String> = Vec::new();
-        let dir = self.root.join("profiles");
+        let dir = &self.profiles;
         let mut todo: Vec<String> = Vec::new();
         for e in fs::read_dir(&dir).map_err(io_err(dir.display()))?.flatten() {
             if !e.path().is_dir() || e.path().is_symlink() {
@@ -356,9 +456,9 @@ impl Store {
         let mut removed = Vec::new();
         for (name, _) in self.list()? {
             if !live.contains(&name) {
-                let path = self.root.join("store").join(&name);
+                let path = self.store.join(&name);
                 remove_tree(&path).map_err(io_err(path.display()))?;
-                let _ = fs::remove_file(self.root.join("store").join(format!("{name}.drv")));
+                let _ = fs::remove_file(self.drvs.join(format!("{name}.drv")));
                 removed.push(name);
             }
         }

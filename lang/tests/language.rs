@@ -344,3 +344,14 @@ fn tables_show_lists_of_records() {
     assert_eq!(lines[3], "notes.md   .file  2.0 KB");
     assert_eq!(lines[4], "video.mp4  .file  3.0 MB");
 }
+
+#[test]
+fn a_path_under_a_variable() {
+    // `/` without spaces is part of a path, never division.
+    assert_eq!(ok(r#"out :: "/store/x"
+$out/bin/tool"#), Value::Path("/store/x/bin/tool".into()));
+    assert_eq!(ok(r#"out :: "/store/x/"
+[$out/share, $out]"#), Value::List(vec![Value::Path("/store/x/share".into()), Value::Str("/store/x/".into())]));
+    assert_eq!(ok("a :: 6\nb :: 3\n$a / $b"), Value::Int(2));
+    assert!(run("n :: 3\n$n/x").is_err_and(|e| e.message.contains("not a path")));
+}

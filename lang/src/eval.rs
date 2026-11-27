@@ -566,6 +566,11 @@ impl<H: Host> Interpreter<H> {
                     }));
                 }
             },
+            ExprKind::VarPath(n, rest) => match self.lookup(n).map(|b| &b.value) {
+                Some(Value::Str(base) | Value::Path(base)) => Value::Path(format!("{}/{rest}", base.trim_end_matches('/'))),
+                Some(v) => return Err(err(format!("`${n}/{rest}`: `${n}` is a {}, not a path", v.kind()))),
+                None => return Err(err(format!("`${n}` isn't declared (declare it with `{n} :: ...`)"))),
+            },
             ExprKind::Word(w) => Value::Str(w.clone()),
             ExprKind::Interp(parts) => {
                 let mut out = String::new();
@@ -663,7 +668,8 @@ impl<H: Host> Interpreter<H> {
                 // Everything visible here, top level included: a function
                 // imported from another file keeps that file's names.
                 let captured = self.scopes.iter().flat_map(|s| s.iter()).map(|(n, b)| (n.clone(), b.value.clone())).collect();
-                Value::Closure(Rc::new(ClosureValue { code: code.clone(), captured, source: self.source.clone() }))
+                let text = self.source.as_ref().and_then(|s| s.text.get(e.span.clone())).map(String::from);
+                Value::Closure(Rc::new(ClosureValue { code: code.clone(), captured, source: self.source.clone(), text }))
             }
             ExprKind::Pipeline(p) => self.pipeline(p)?,
             ExprKind::Type(t) => Value::Type(Rc::new(t.clone())),

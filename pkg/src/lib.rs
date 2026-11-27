@@ -33,9 +33,10 @@
 pub mod base32;
 pub mod package;
 mod platform;
+pub mod steps;
 pub mod store;
 
-pub use package::{Package, Source};
+pub use package::{Package, Source, Step};
 
 /// The standard modules, by name (`import "kirin:build"`).
 pub fn std_module(name: &str) -> Option<&'static str> {

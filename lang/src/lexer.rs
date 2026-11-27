@@ -30,6 +30,8 @@ pub enum Tok {
     Interp(Vec<Piece>),
     /// `$name`
     Var(String),
+    /// `$out/bin/tool`: a path under a variable's (no spaces around `/`).
+    VarPath(String, String),
     Path(String),
     /// `.warn`
     Case(String),
@@ -94,6 +96,7 @@ impl Tok {
                 | Tok::Str(_)
                 | Tok::Interp(_)
                 | Tok::Var(_)
+                | Tok::VarPath(..)
                 | Tok::Path(_)
                 | Tok::Case(_)
                 | Tok::RParen
@@ -221,7 +224,14 @@ impl<'a> Lexer<'a> {
                 }
                 '$' if self.peek2().is_some_and(is_name_start) => {
                     self.bump();
-                    Tok::Var(self.take_while(|c| is_name_char(c) || c == '-').to_string())
+                    let name = self.take_while(|c| is_name_char(c) || c == '-').to_string();
+                    // `$out/bin`: a path under it (a binary `/` has spaces).
+                    if self.peek() == Some('/') && self.peek2().is_some_and(|n| !n.is_whitespace() && n != '=' && !ends_path(n)) {
+                        self.bump();
+                        Tok::VarPath(name, self.take_while(|c| !ends_path(c)).to_string())
+                    } else {
+                        Tok::Var(name)
+                    }
                 }
                 '$' => return Err(self.error(start, "`$` starts a variable: `$name`")),
                 c if c.is_ascii_digit() => self.number()?,

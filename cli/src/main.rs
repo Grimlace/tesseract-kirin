@@ -45,7 +45,7 @@ fn say(line: &str) {
 }
 
 fn store() -> Result<kirin_pkg::Store, String> {
-    kirin_pkg::Store::open(kirin_pkg::Store::default_root())
+    kirin_pkg::Store::default_store()
 }
 
 fn installed_rows(list: &[kirin_pkg::store::Installed]) -> Value {

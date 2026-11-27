@@ -8,7 +8,7 @@
 //! | `version`     | string                        | optional                              |
 //! | `sources`     | list of sources               | unpacked into the build directory     |
 //! | `inputs`      | record of packages            | each one's store path as `$<field>`   |
-//! | `build`       | list of strings or files      | shell steps, run in order; a path is a script file |
+//! | `build`       | Kirin block, or list of steps | run in order (see below)              |
 //! | `env`         | record of strings             | more environment for the steps        |
 //! | `description` | string                        | for people; not part of the hash      |
 //!
@@ -16,6 +16,21 @@
 //! `{ path }` (a local file or directory, hashed by content). Both take an
 //! optional `dest`, the folder to unpack into (default: the build
 //! directory itself); `unpack: false` keeps an archive as a file.
+//!
+//! A step is **Kirin** (decisions D2), a block run by the builder in the
+//! unpacked sources, with `$out` and each input as variables and the
+//! commands of [`crate::steps`] (`mkdir`, `copy`, `write`, `glob`, …; any
+//! other name runs that program):
+//!
+//! ```kirin
+//! build: {
+//!     mkdir $out/bin
+//!     wasmc hello.wat $out/bin/hello.cwasm
+//! }
+//! ```
+//!
+//! or **shell** text, or a script file (`./build.sh`), for software that
+//! comes with shell scripts (`sh -eu` on the development machine).
 
 use kirin::Value;
 use std::fmt::Write;
@@ -43,7 +58,7 @@ pub struct Package {
     pub description: String,
     pub sources: Vec<Source>,
     pub inputs: Vec<(String, Package)>,
-    pub build: Vec<String>,
+    pub build: Vec<Step>,
     pub env: Vec<(String, String)>,
 }
 
@@ -59,13 +74,68 @@ fn string(v: Option<&Value>, what: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// A build step: shell text, or a script file (`./build.sh`) whose
-/// contents are the step, so the hash covers the script.
-fn step(v: &Value, base: &Path) -> Result<String, String> {
+/// A build step.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    /// Shell text (from a script file, its contents, so the hash covers it).
+    Shell(String),
+    /// A Kirin block: its text, the outside values it uses (`$name`, as
+    /// they show), and the block itself, to run.
+    Kirin { text: String, uses: Vec<(String, String)>, code: Value },
+}
+
+impl Step {
+    /// Its first line, for progress.
+    pub fn summary(&self) -> &str {
+        let text = match self {
+            Step::Shell(s) => s,
+            Step::Kirin { text, .. } => text.trim_start_matches('{').trim_start(),
+        };
+        text.lines().next().unwrap_or("")
+    }
+}
+
+/// `$name`s in Kirin text (names the builder gives aren't uses).
+fn referenced(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c != '$' {
+            continue;
+        }
+        let rest = &text[i + 1..];
+        let len = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(rest.len());
+        let name = rest[..len].trim_end_matches('-');
+        if !name.is_empty() && !out.iter().any(|n| n == name) {
+            out.push(name.into());
+        }
+    }
+    out
+}
+
+/// A build step: Kirin (a block), shell text, or a script file
+/// (`./build.sh`) whose contents are the step, so the hash covers the
+/// script. `given` are the names the builder binds (`out`, the inputs).
+fn step(v: &Value, base: &Path, given: &[&str]) -> Result<Step, String> {
     match v {
-        Value::Str(s) => Ok(s.clone()),
-        Value::Path(p) => std::fs::read_to_string(base.join(p)).map_err(|e| format!("the step {p}: {e}")),
-        other => Err(format!("a build step is text or a script file, not a {}", other.kind())),
+        Value::Str(s) => Ok(Step::Shell(s.clone())),
+        Value::Path(p) => std::fs::read_to_string(base.join(p)).map(Step::Shell).map_err(|e| format!("the step {p}: {e}")),
+        Value::Closure(c) if c.code.params.is_empty() => {
+            let text = c.text.clone().ok_or("a Kirin step whose text isn't known")?;
+            // What it uses from around it is part of what it builds.
+            let mut uses = Vec::new();
+            for name in referenced(&text) {
+                if given.contains(&name.as_str()) {
+                    continue;
+                }
+                if let Some((_, v)) = c.captured.iter().rev().find(|(n, _)| *n == name) {
+                    uses.push((name, kirin::show(v)));
+                }
+            }
+            Ok(Step::Kirin { text, uses, code: v.clone() })
+        }
+        Value::Closure(_) => Err("a Kirin build step takes no parameters: `$out` and the inputs are variables".into()),
+        other => Err(format!("a build step is a Kirin block, shell text or a script file, not a {}", other.kind())),
     }
 }
 
@@ -114,11 +184,13 @@ impl Package {
             }
             Some(other) => return Err(ctx(format!("`inputs` is a record of packages, not a {}", other.kind()))),
         }
+        let mut given: Vec<&str> = vec!["out", "src"];
+        given.extend(inputs.iter().map(|(n, _): &(String, Package)| n.as_str()));
         let build = match field(fields, "build") {
             None | Some(Value::Nothing) => Vec::new(),
-            Some(Value::List(steps)) => steps.iter().map(|s| step(s, base)).collect::<Result<_, _>>().map_err(ctx)?,
-            Some(Value::Str(s)) => vec![s.clone()],
-            Some(other) => return Err(ctx(format!("`build` is a list of steps, not a {}", other.kind()))),
+            Some(Value::List(steps)) => steps.iter().map(|s| step(s, base, &given)).collect::<Result<_, _>>().map_err(ctx)?,
+            Some(v @ (Value::Str(_) | Value::Closure(_))) => vec![step(v, base, &given).map_err(ctx)?],
+            Some(other) => return Err(ctx(format!("`build` is a Kirin block or a list of steps, not a {}", other.kind()))),
         };
         let env = match field(fields, "env") {
             None | Some(Value::Nothing) => Vec::new(),
@@ -166,7 +238,18 @@ impl Package {
             let _ = writeln!(d, "env {n} {}", quote(v));
         }
         for step in &self.build {
-            let _ = writeln!(d, "step {}", quote(step));
+            match step {
+                // As before Kirin steps, so shell packages keep their names.
+                Step::Shell(s) => {
+                    let _ = writeln!(d, "step {}", quote(s));
+                }
+                Step::Kirin { text, uses, .. } => {
+                    let _ = writeln!(d, "step-kirin {}", quote(text));
+                    for (n, v) in uses {
+                        let _ = writeln!(d, "  uses {n} {}", quote(v));
+                    }
+                }
+            }
         }
         d
     }

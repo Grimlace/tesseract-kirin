@@ -37,12 +37,15 @@ pub enum Value {
 }
 
 /// A closure and the names it captured.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ClosureValue {
     pub code: Rc<Closure>,
     pub captured: Vec<(String, Value)>,
     /// Where it was written, so errors inside it point there.
     pub source: Option<Rc<crate::Source>>,
+    /// Its text as written (`{ … }`): what a package's derivation hashes
+    /// for a Kirin build step.
+    pub text: Option<String>,
 }
 
 /// The range of `int`: every `s64` and every `u64`.
