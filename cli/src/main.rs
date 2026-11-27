@@ -18,6 +18,14 @@
 //!   as the second argument: `pkg:install $p os`.
 //!
 //! Run a file instead of the prompt with `kirin script.kirin`.
+//!
+//! **On the OS**, a script that uses `pkg:` commands where this program
+//! can't change the system's store itself (only the builder service may)
+//! goes to the builder: its folder is handed over, as a flake is, and the
+//! builder runs it there (`builder.rs`).
+
+#[cfg(target_os = "tesseract")]
+mod builder;
 
 use kirin::eval::Arg;
 use kirin::{Host, Interpreter, Navigation, Value, show};
@@ -38,7 +46,7 @@ struct HostFs {
     base: PathBuf,
 }
 
-const PKG_COMMANDS: &[&str] = &["pkg:plan", "pkg:build", "pkg:install", "pkg:uninstall", "pkg:installed", "pkg:generations", "pkg:rollback", "pkg:store", "pkg:gc"];
+use kirin_pkg::commands::COMMANDS as PKG_COMMANDS;
 
 fn say(line: &str) {
     eprintln!("{line}");
@@ -46,10 +54,6 @@ fn say(line: &str) {
 
 fn store() -> Result<kirin_pkg::Store, String> {
     kirin_pkg::Store::default_store()
-}
-
-fn installed_rows(list: &[kirin_pkg::store::Installed]) -> Value {
-    Value::List(list.iter().map(|i| Value::Record(vec![("name".into(), Value::Str(i.name.clone())), ("store".into(), Value::Str(i.store_name.clone()))])).collect())
 }
 
 impl HostFs {
@@ -194,88 +198,9 @@ impl HostFs {
         Ok(v)
     }
 
-    /// A `pkg:` command.
+    /// A `pkg:` command, on the store `kirin_pkg::Store::default_store`.
     fn package(&self, name: &str, input: Value, args: &[Value]) -> Result<Value, String> {
-        // The package: piped in, or the first argument.
-        let (value, rest) = match input {
-            Value::Nothing => (args.first().cloned(), args.get(1..).unwrap_or(&[])),
-            v => (Some(v), args),
-        };
-        let pkg = || -> Result<kirin_pkg::Package, String> {
-            kirin_pkg::Package::from_value(value.as_ref().ok_or(format!("`{name}` needs a package: {name} $p, or $p | {name}"))?, &self.base)
-        };
-        let profile = match rest.first() {
-            Some(Value::Str(p)) => p.clone(),
-            _ => "default".into(),
-        };
-        let store = store()?;
-        match name {
-            "pkg:plan" => {
-                let p = pkg()?;
-                let missing: Vec<Value> = p.closure().into_iter().filter(|q| !store.has(q)).map(|q| Value::Str(q.store_name())).collect();
-                Ok(Value::Record(vec![
-                    ("name".into(), Value::Str(p.full_name())),
-                    ("path".into(), Value::Path(store.path_of(&p).display().to_string())),
-                    ("built".into(), Value::Bool(missing.is_empty())),
-                    ("to-build".into(), Value::List(missing)),
-                    ("derivation".into(), Value::Str(p.derivation())),
-                ]))
-            }
-            "pkg:build" => store.realize(&pkg()?, &mut say).map(|b| Value::Path(b.path.display().to_string())),
-            "pkg:install" => {
-                let p = pkg()?;
-                let n = store.install(&profile, &p, &mut say)?;
-                Ok(Value::Str(format!("{} installed in {profile} (generation {n})", p.full_name())))
-            }
-            "pkg:uninstall" => match args.first() {
-                Some(Value::Str(n)) => {
-                    let profile = match args.get(1) {
-                        Some(Value::Str(p)) => p.clone(),
-                        _ => "default".into(),
-                    };
-                    store.uninstall(&profile, n).map(|g| Value::Str(format!("removed {n} from {profile} (generation {g})")))
-                }
-                _ => Err("`pkg:uninstall` needs the package's name: pkg:uninstall doom".into()),
-            },
-            "pkg:installed" => {
-                let profile = match args.first() {
-                    Some(Value::Str(p)) => p.clone(),
-                    _ => "default".into(),
-                };
-                store.installed(&profile).map(|l| installed_rows(&l))
-            }
-            "pkg:generations" => {
-                let profile = match args.first() {
-                    Some(Value::Str(p)) => p.clone(),
-                    _ => "default".into(),
-                };
-                Ok(Value::List(
-                    store
-                        .generations(&profile)?
-                        .into_iter()
-                        .map(|g| {
-                            Value::Record(vec![
-                                ("number".into(), Value::Int(g.number as i128)),
-                                ("current".into(), Value::Bool(g.current)),
-                                ("packages".into(), Value::List(g.packages.into_iter().map(|i| Value::Str(i.name)).collect())),
-                            ])
-                        })
-                        .collect(),
-                ))
-            }
-            "pkg:rollback" => {
-                let profile = match args.first() {
-                    Some(Value::Str(p)) => p.clone(),
-                    _ => "default".into(),
-                };
-                store.rollback(&profile).map(|g| Value::Str(format!("{profile} is at generation {g}")))
-            }
-            "pkg:store" => Ok(Value::List(
-                store.list()?.into_iter().map(|(n, size)| Value::Record(vec![("name".into(), Value::Str(n)), ("size".into(), Value::Size(size))])).collect(),
-            )),
-            "pkg:gc" => store.collect_garbage().map(|r| Value::List(r.into_iter().map(Value::Str).collect())),
-            _ => unreachable!(),
-        }
+        kirin_pkg::commands::run(name, input, args, &self.base, &store()?, &mut say)
     }
 }
 
@@ -374,6 +299,10 @@ fn main() {
             eprintln!("{file}: {e}");
             std::process::exit(1)
         });
+        #[cfg(target_os = "tesseract")]
+        if let Some(code) = builder::delegate(Path::new(&file), &src) {
+            std::process::exit(code);
+        }
         match shell.run(&src) {
             Ok(v) => print_value(&v),
             Err(e) => {

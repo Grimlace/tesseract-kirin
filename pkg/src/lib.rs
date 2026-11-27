@@ -31,6 +31,7 @@
 //! `platform`. The package format and hashing are the same on both.
 
 pub mod base32;
+pub mod commands;
 pub mod package;
 mod platform;
 pub mod steps;

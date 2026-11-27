@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "kirin-builder"
+version = "0.0.0"
+edition = "2024"
+description = "The builder service: the one program that may change /store. Clients hand it a package's folder; it runs their Kirin script with the pkg: commands on the system's store. The OS only (std, x86_64-tesseract)."
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "builder"
+path = "src/main.rs"
+
+[dependencies]
+kirin = { path = "../lang" }
+kirin-pkg = { path = "../pkg" }
+rt = { path = "../../userspace/rt", features = ["std"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "debuginfo"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("tesseract"))'] }

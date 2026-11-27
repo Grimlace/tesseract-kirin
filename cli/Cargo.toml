@@ -12,3 +12,10 @@ path = "src/main.rs"
 [dependencies]
 kirin = { path = "../lang" }
 kirin-pkg = { path = "../pkg" }
+
+# On the OS: the builder service's client (rt's typed clients).
+[target.'cfg(target_os = "tesseract")'.dependencies]
+rt = { path = "../../userspace/rt", features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("tesseract"))'] }

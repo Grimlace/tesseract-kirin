@@ -1,5 +1,7 @@
 [workspace]
 members = ["lang", "cli", "pkg"]
+# Built only for the OS (std, `x86_64-tesseract`), on its own.
+exclude = ["builder"]
 resolver = "3"
 
 [profile.dev]
