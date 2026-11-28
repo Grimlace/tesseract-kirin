@@ -331,6 +331,12 @@ impl<H: Host> Interpreter<H> {
         let saved = self.scopes.split_off(1);
         self.scopes.push(captured);
         self.scopes.push(Vec::new());
+        // Its own file is the source while it runs: closures made in it
+        // (a build step from `kirin:build`) take their text from there.
+        let caller_source = match &closure.source {
+            Some(s) => self.source.replace(s.clone()),
+            None => self.source.clone(),
+        };
         let mut args = args.into_iter();
         let mut bound: Result<()> = Ok(());
         for p in &code.params {
@@ -369,6 +375,7 @@ impl<H: Host> Interpreter<H> {
             self.scopes.last_mut().unwrap().push((p.name.clone(), Binding { value, mutable: false, ty: p.ty.clone() }));
         }
         let result = bound.and_then(|()| self.block(&code.body).map_err(|e| in_source(e, &closure.source)));
+        self.source = caller_source;
         self.scopes.truncate(1);
         self.scopes.extend(saved);
         let value = result?;

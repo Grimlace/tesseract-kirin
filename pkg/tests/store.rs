@@ -198,6 +198,41 @@ fn kirin_steps_build_without_a_shell() {
 }
 
 #[test]
+fn globs_exclude_and_commands_run_in_parallel() {
+    let dir = scratch("kirin-parallel");
+    let store = Store::open(dir.join("root")).unwrap();
+    fs::create_dir_all(dir.join("src/lib")).unwrap();
+    for f in ["a.c", "b.c", "lib/c.c", "lib/skip_me.c", "notes.txt"] {
+        fs::write(dir.join("src").join(f), f).unwrap();
+    }
+    // A function making the package, as `kirin:build` does: its step is
+    // made inside the call and still knows its text.
+    let p = package(
+        r#"make :: fn(compile: list<string>, exclude: list<string>) {
+    {
+        name: "parallel",
+        sources: [{ path: "./src" }],
+        build: [{
+            files :: glob $compile ($exclude | each { |p| "!{$p}" })
+            parallel ($files | each { |f| ["cp", $f, "{$f}.o"] })
+            mkdir $out
+            write $out/objects "{glob "**/*.o" | join " "}"
+        }],
+    }
+}
+$make(compile: ["*.c", "lib/*.c"], exclude: ["lib/skip_*"])"#,
+        &dir,
+    );
+    assert!(p.derivation().contains("glob $compile"), "{}", p.derivation());
+    let out = store.realize(&p, &mut quiet()).unwrap_or_else(|e| panic!("{e}")).path;
+    assert_eq!(fs::read_to_string(out.join("objects")).unwrap(), "a.c.o b.c.o lib/c.c.o");
+
+    // One failing command fails the step.
+    let bad = package(r#"{ name: "fails-in-parallel", sources: [], build: { parallel [["true"], ["false"], ["true"]] } }"#, &dir);
+    assert!(store.realize(&bad, &mut quiet()).unwrap_err().contains("`false ` failed"));
+}
+
+#[test]
 fn the_system_store_installs_into_generations() {
     let dir = scratch("system");
     let root = dir.join("root");

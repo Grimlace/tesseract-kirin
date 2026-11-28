@@ -11,6 +11,14 @@
 //! | `build`       | Kirin block, or list of steps | run in order (see below)              |
 //! | `env`         | record of strings             | more environment for the steps        |
 //! | `description` | string                        | for people; not part of the hash      |
+//! | `app`         | `{ run, name?, description? }`| it's an app: see below                |
+//!
+//! A package is an **app** only if it says so: `app: { run: "doom.wasm" }`
+//! (the WebAssembly in `$out` to run; `name` and `description` default to
+//! the package's). The builder writes it to `$out/.app` (`name=`, `run=`,
+//! `description=` lines), and the OS lists the apps installed in its
+//! profile, and runs them, from that. Anything else installed (libraries,
+//! data, tools) is plain store content: there, not an app.
 //!
 //! A source is `{ url, sha256 }` (fetched once, checked, then cached), or
 //! `{ path }` (a local file or directory, hashed by content). Both take an
@@ -60,6 +68,23 @@ pub struct Package {
     pub inputs: Vec<(String, Package)>,
     pub build: Vec<Step>,
     pub env: Vec<(String, String)>,
+    pub app: Option<App>,
+}
+
+/// What makes a package an app: the WebAssembly to run, under its `$out`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct App {
+    pub name: String,
+    pub description: String,
+    pub run: String,
+}
+
+impl App {
+    /// `$out/.app`: a line each, for the OS to read.
+    pub fn file(&self) -> String {
+        let line = |s: &str| s.replace(['\n', '\r'], " ");
+        format!("name={}\nrun={}\ndescription={}\n", line(&self.name), line(&self.run), line(&self.description))
+    }
 }
 
 fn field<'a>(fields: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
@@ -150,7 +175,7 @@ impl Package {
     /// `base` and hashed now, so the package says exactly what it builds.
     pub fn from_value(value: &Value, base: &Path) -> Result<Package, String> {
         let Value::Record(fields) = value else { return Err(format!("a package is a record, not a {}", value.kind())) };
-        let known = ["name", "version", "description", "sources", "inputs", "build", "env"];
+        let known = ["name", "version", "description", "sources", "inputs", "build", "env", "app"];
         if let Some((n, _)) = fields.iter().find(|(n, _)| !known.contains(&n.as_str())) {
             return Err(format!("packages have no field `{n}` (they have {})", known.join(", ")));
         }
@@ -204,7 +229,24 @@ impl Package {
                 .map_err(ctx)?,
             Some(other) => return Err(ctx(format!("`env` is a record of strings, not a {}", other.kind()))),
         };
-        Ok(Package { name, version, description, sources, inputs, build, env })
+        let app = match field(fields, "app") {
+            None | Some(Value::Nothing) => None,
+            Some(Value::Record(items)) => {
+                if let Some((n, _)) = items.iter().find(|(n, _)| !["run", "name", "description"].contains(&n.as_str())) {
+                    return Err(ctx(format!("`app` has no field `{n}` (it has run, name, description)")));
+                }
+                let run = string(field(items, "run"), "`app.run`").map_err(ctx)?.ok_or_else(|| ctx("`app` needs `run`: the WebAssembly to run, in $out".into()))?;
+                if run.is_empty() || run.starts_with('/') || run.split('/').any(|p| p == "..") {
+                    return Err(ctx(format!("`app.run` is a path inside $out: {run}")));
+                }
+                let app_name = string(field(items, "name"), "`app.name`").map_err(ctx)?.unwrap_or_else(|| name.clone());
+                check_name(&app_name, "the app's name").map_err(ctx)?;
+                let app_description = string(field(items, "description"), "`app.description`").map_err(ctx)?.unwrap_or_else(|| description.clone());
+                Some(App { name: app_name, description: app_description, run })
+            }
+            Some(other) => return Err(ctx(format!("`app` is a record ({{ run }}), not a {}", other.kind()))),
+        };
+        Ok(Package { name, version, description, sources, inputs, build, env, app })
     }
 
     /// `name-version`, or `name`.
@@ -236,6 +278,10 @@ impl Package {
         }
         for (n, v) in &self.env {
             let _ = writeln!(d, "env {n} {}", quote(v));
+        }
+        // What `$out/.app` will hold (only for apps: others keep their names).
+        if let Some(app) = &self.app {
+            let _ = writeln!(d, "app {}", quote(&app.file()));
         }
         for step in &self.build {
             match step {

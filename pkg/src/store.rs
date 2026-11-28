@@ -316,6 +316,12 @@ impl Store {
         if !out.exists() {
             return Err(format!("{}: the build made nothing at $out", p.store_name()));
         }
+        if let Some(app) = &p.app {
+            if !out.join(&app.run).is_file() {
+                return Err(format!("{}: it's an app that runs {}, but the build made no $out/{}", p.store_name(), app.run, app.run));
+            }
+            fs::write(out.join(".app"), app.file()).map_err(io_err(".app"))?;
+        }
         fs::write(self.drvs.join(format!("{}.drv", p.store_name())), p.derivation()).map_err(io_err("derivation"))?;
         set_read_only(out).map_err(io_err(out.display()))
     }

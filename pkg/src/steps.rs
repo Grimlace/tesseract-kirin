@@ -11,9 +11,10 @@
 //! | `write path text`     | a file with that text                              |
 //! | `read path`           | a file's text                                      |
 //! | `exists path`         | whether it's there                                 |
-//! | `glob pattern`        | paths matching (`*` in a name, `**` for any depth), sorted |
+//! | `glob pattern…`       | paths matching (`*` in a name, `**` for any depth), sorted; a `!pattern` takes its matches out |
 //! | `list [dir]`          | a directory's names, sorted                        |
 //! | `run program args…`   | run a program (also: any other command name)       |
+//! | `parallel commands`   | run each (a list: program and arguments), `$JOBS` at a time |
 //! | `> dir`               | move into a directory (`<` back up)                |
 //!
 //! A program runs in the current directory with the build's environment
@@ -125,24 +126,77 @@ impl Builder<'_> {
     }
 
     fn run(&mut self, program: &str, args: &[String]) -> Result<Value, String> {
-        let _ = writeln!(self.log, "$ {program} {}", args.join(" "));
-        let mut cmd = Command::new(program);
-        cmd.args(args).current_dir(&self.dir).env_clear().stdin(Stdio::null());
-        for (n, v) in self.env {
-            cmd.env(n, v);
-        }
-        let out = cmd.output().map_err(|e| format!("`{program}`: {e}"))?;
-        let mut log = self.log;
-        let _ = log.write_all(&out.stdout);
-        let _ = log.write_all(&out.stderr);
-        if !out.status.success() {
-            let said = String::from_utf8_lossy(&out.stderr);
-            let last: Vec<&str> = said.lines().rev().take(5).collect();
-            let last: Vec<&str> = last.into_iter().rev().collect();
-            return Err(format!("`{program} {}` failed ({}){}{}", args.join(" "), out.status, if last.is_empty() { "" } else { ":\n" }, last.join("\n")));
-        }
-        Ok(Value::Str(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+        run_program(&self.dir, self.env, self.log, program, args)
     }
+
+    /// `patterns`' matches, less those of the `!` ones, sorted.
+    fn glob(&self, patterns: &[String]) -> Result<Vec<String>, String> {
+        let one = |pattern: &str| -> Result<Vec<String>, String> {
+            let parts: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+            let (root, shown) = if pattern.starts_with('/') { (PathBuf::from("/"), "/".to_string()) } else { (self.dir.clone(), String::new()) };
+            let mut found = Vec::new();
+            glob_in(&root, shown.trim_end_matches('/'), &parts, &mut found).map_err(|e| format!("glob {pattern}: {e}"))?;
+            Ok(found)
+        };
+        let mut found = std::collections::BTreeSet::new();
+        let mut out = std::collections::BTreeSet::new();
+        for p in patterns {
+            match p.strip_prefix('!') {
+                Some(not) => out.extend(one(not)?),
+                None => found.extend(one(p)?),
+            }
+        }
+        Ok(found.into_iter().filter(|f| !out.contains(f)).collect())
+    }
+
+    /// Run `commands` (each a program and its arguments), `$JOBS` at a
+    /// time; each one's output goes to the log whole, when it's done.
+    fn parallel(&self, commands: Vec<Vec<String>>) -> Result<(), String> {
+        let jobs = self.env.iter().find(|(n, _)| n == "JOBS").and_then(|(_, v)| v.parse().ok()).unwrap_or(1usize).max(1);
+        let next = std::sync::Mutex::new(commands.into_iter());
+        let failed = std::sync::Mutex::new(None::<String>);
+        std::thread::scope(|scope| {
+            for _ in 0..jobs {
+                scope.spawn(|| {
+                    loop {
+                        if failed.lock().unwrap().is_some() {
+                            return;
+                        }
+                        let Some(words) = next.lock().unwrap().next() else { return };
+                        let Some((program, args)) = words.split_first() else { continue };
+                        let mut log = Vec::new();
+                        let result = run_program(&self.dir, self.env, &mut log, program, args);
+                        let _ = (&*self.log).write_all(&log);
+                        if let Err(e) = result {
+                            failed.lock().unwrap().get_or_insert(e);
+                        }
+                    }
+                });
+            }
+        });
+        failed.into_inner().unwrap().map_or(Ok(()), Err)
+    }
+}
+
+/// Run `program` in `dir` with only `env`; what it says goes to `log`; its
+/// standard output, trimmed, is the value.
+fn run_program(dir: &Path, env: &[(String, String)], mut log: impl Write, program: &str, args: &[String]) -> Result<Value, String> {
+    let _ = writeln!(log, "$ {program} {}", args.join(" "));
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(dir).env_clear().stdin(Stdio::null());
+    for (n, v) in env {
+        cmd.env(n, v);
+    }
+    let out = cmd.output().map_err(|e| format!("`{program}`: {e}"))?;
+    let _ = log.write_all(&out.stdout);
+    let _ = log.write_all(&out.stderr);
+    if !out.status.success() {
+        let said = String::from_utf8_lossy(&out.stderr);
+        let last: Vec<&str> = said.lines().rev().take(5).collect();
+        let last: Vec<&str> = last.into_iter().rev().collect();
+        return Err(format!("`{program} {}` failed ({}){}{}", args.join(" "), out.status, if last.is_empty() { "" } else { ":\n" }, last.join("\n")));
+    }
+    Ok(Value::Str(String::from_utf8_lossy(&out.stdout).trim().to_string()))
 }
 
 impl Host for Builder<'_> {
@@ -178,13 +232,16 @@ impl Host for Builder<'_> {
             "read" => fs::read_to_string(self.path(&one(&args)?)?).map(Value::Str).map_err(|e| format!("read: {e}")),
             "exists" => Ok(Value::Bool(fs::symlink_metadata(self.path(&one(&args)?)?).is_ok())),
             "glob" => {
-                let pattern = text(&one(&args)?)?;
-                let parts: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
-                let (root, shown) = if pattern.starts_with('/') { (PathBuf::from("/"), "/".to_string()) } else { (self.dir.clone(), String::new()) };
-                let mut found = Vec::new();
-                glob_in(&root, shown.trim_end_matches('/'), &parts, &mut found).map_err(|e| format!("glob {pattern}: {e}"))?;
-                found.sort();
-                Ok(Value::List(found.into_iter().map(Value::Path).collect()))
+                let patterns = words(&args)?;
+                if patterns.is_empty() {
+                    return Err("`glob` needs a pattern: glob \"src/*.c\"".into());
+                }
+                Ok(Value::List(self.glob(&patterns)?.into_iter().map(Value::Path).collect()))
+            }
+            "parallel" => {
+                let Some(Value::List(items)) = args.first() else { return Err("`parallel` takes a list of commands: parallel [[program, args…], …]".into()) };
+                let commands = items.iter().map(|c| words(std::slice::from_ref(c))).collect::<Result<Vec<_>, _>>()?;
+                self.parallel(commands).map(|()| Value::Nothing)
             }
             "list" => {
                 let dir = match args.first() {

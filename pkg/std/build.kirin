@@ -9,7 +9,13 @@
 
 # A C program: compile the files matching `compile` (paths relative to the
 # unpacked sources; `exclude` takes patterns too) with the toolchain's clang,
-# in parallel, link them into `output`, and install it in $out.
+# in parallel, link them into `output`, and install it in $out. The steps
+# are Kirin, so they run the same on the development machine and on the OS.
+# The toolchain is wasi-sdk (a native `bin/clang`) or clang as WebAssembly
+# (`wasm/packages/clang.kirin`: `bin/llvm.wasm`, run by the OS's `wasm`;
+# told where its headers and libraries are, which a native clang finds
+# beside itself). Paths given to clang are absolute: a WebAssembly program
+# has no working directory.
 c-project :: fn(
     name: string,
     version: string = "",
@@ -26,20 +32,28 @@ c-project :: fn(
     before: list<any> = [],
     after: list<any> = [],
     output: string,
+    # `{ run: "<output>" }` to make it an app (see packages' `app`).
+    app: any = nothing,
 ) {
-    skip :: if ($exclude | length) == 0 { "__nothing__" } else { $exclude | join "|" }
-    flags :: $cflags | join " "
-    list-sources :: "for f in {$compile | join " "}; do case \"$f\" in {$skip}) ;; *) echo \"$f\" ;; esac; done > .sources"
-    compile-all :: "mkdir -p .obj && xargs -P $JOBS -I@ sh -c '$cc/bin/clang --target={$target} {$flags} -c @ -o .obj/$(echo @ | tr / _).o' < .sources"
-    link :: "$cc/bin/clang --target={$target} {$ldflags | join " "} .obj/*.o {$libs | join " "} -o {$output}"
-    install :: "mkdir -p $out && cp {$output} $out/"
     {
         name: $name,
         version: $version,
         description: $description,
         sources: $src,
         inputs: $inputs with { cc: $toolchain },
-        build: $before + [$list-sources, $compile-all, $link, $install] + $after,
+        app: $app,
+        build: $before + [{
+            clang :: if (exists "{$cc}/bin/clang") {
+                ["{$cc}/bin/clang", "--target={$target}"]
+            } else {
+                ["wasm", "{$cc}/bin/llvm.wasm", "clang", "--target={$target}", "--sysroot={$cc}/share/wasi-sysroot", "-resource-dir={glob "{$cc}/lib/clang/*" | first}"]
+            }
+            sources :: glob $compile ($exclude | each { |p| "!{$p}" })
+            parallel ($sources | each { |f| [$clang, $cflags, "-c", "{$src}/{$f}", "-o", "{$src}/{$f}.o"] })
+            run $clang $ldflags ($sources | each { |f| "{$src}/{$f}.o" }) $libs "-o" "{$src}/{$output}"
+            mkdir $out
+            copy $output $out
+        }] + $after,
     }
 }
 
