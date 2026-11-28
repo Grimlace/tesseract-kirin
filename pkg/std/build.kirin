@@ -57,4 +57,23 @@ c-project :: fn(
     }
 }
 
-{ c-project: $c-project }
+# Native code for the OS: `pkg` as it is, with each of its WebAssembly
+# files compiled ahead of time beside it (`x.wasm` gets `x.cwasm`) by
+# `wasmc` (`wasm/packages/wasmc.kirin`). The OS's host runs that instead of
+# compiling, as a Linux package ships binaries. Another package, so `pkg`
+# itself stays portable WebAssembly.
+native :: fn(pkg: any, wasmc: any, version: string = "native") {
+    {
+        name: $pkg.name,
+        version: $version,
+        description: "{$pkg.name}, compiled for x86_64-tesseract",
+        inputs: { pkg: $pkg, wasmc: $wasmc },
+        build: {
+            copy $pkg $out
+            # One at a time: clang takes 4 GiB to compile.
+            glob "{$out}/**/*.wasm" | each { |f| run "{$wasmc}/bin/wasmc" $f }
+        },
+    }
+}
+
+{ c-project: $c-project, native: $native }

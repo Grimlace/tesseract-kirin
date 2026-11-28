@@ -217,6 +217,7 @@ fn globs_exclude_and_commands_run_in_parallel() {
             parallel ($files | each { |f| ["cp", $f, "{$f}.o"] })
             mkdir $out
             write $out/objects "{glob "**/*.o" | join " "}"
+            write $out/absolute "{glob "{$src}/lib/*.o" | join " "}"
         }],
     }
 }
@@ -226,6 +227,8 @@ $make(compile: ["*.c", "lib/*.c"], exclude: ["lib/skip_*"])"#,
     assert!(p.derivation().contains("glob $compile"), "{}", p.derivation());
     let out = store.realize(&p, &mut quiet()).unwrap_or_else(|e| panic!("{e}")).path;
     assert_eq!(fs::read_to_string(out.join("objects")).unwrap(), "a.c.o b.c.o lib/c.c.o");
+    let absolute = fs::read_to_string(out.join("absolute")).unwrap();
+    assert!(absolute.starts_with('/') && absolute.ends_with("/src/lib/c.c.o"), "{absolute}");
 
     // One failing command fails the step.
     let bad = package(r#"{ name: "fails-in-parallel", sources: [], build: { parallel [["true"], ["false"], ["true"]] } }"#, &dir);

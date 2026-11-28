@@ -136,6 +136,12 @@ impl Builder<'_> {
             let (root, shown) = if pattern.starts_with('/') { (PathBuf::from("/"), "/".to_string()) } else { (self.dir.clone(), String::new()) };
             let mut found = Vec::new();
             glob_in(&root, shown.trim_end_matches('/'), &parts, &mut found).map_err(|e| format!("glob {pattern}: {e}"))?;
+            // An absolute pattern finds absolute paths.
+            if pattern.starts_with('/') {
+                for f in &mut found {
+                    f.insert(0, '/');
+                }
+            }
             Ok(found)
         };
         let mut found = std::collections::BTreeSet::new();

@@ -25,7 +25,8 @@
 //! the step runner on the OS: `platform`), with an environment made from
 //! scratch: `$out`, one variable per input (its store path), the
 //! package's `env`, and a `PATH` of the inputs' `bin` folders before the
-//! machine's own (not sandboxed yet: host tools are reachable).
+//! machine's own, with its rustup and cargo homes (not sandboxed yet: host
+//! tools are reachable).
 
 use crate::package::{Origin, Package, Source, Step};
 use crate::platform::{self, remove_tree, set_read_only};
@@ -289,6 +290,17 @@ impl Store {
             ("SOURCE_DATE_EPOCH".into(), "1".into()),
             ("LANG".into(), "C".into()),
         ];
+        // The machine's toolchains, found where they are, as `PATH` finds
+        // its tools: rustup and cargo look under `HOME` (the build's own)
+        // otherwise. Not part of the hash, as the host's tools aren't.
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            for (var, dir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+                let at = std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| home.join(dir));
+                if at.is_dir() {
+                    env.push((var.into(), at.display().to_string()));
+                }
+            }
+        }
         for (n, input) in &p.inputs {
             env.push((n.clone(), self.path_of(input).display().to_string()));
         }
