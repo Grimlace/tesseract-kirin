@@ -291,6 +291,11 @@ impl<T: Transport> Services<T> {
         self.list.iter().map(|s| s.name.as_str())
     }
 
+    /// The schema of the service called `name`.
+    pub fn schema(&self, name: &str) -> Option<&Schema> {
+        self.list.iter().find(|s| s.name == name).map(|s| &s.schema)
+    }
+
     fn split<'n>(&self, name: &'n str) -> Option<(usize, &'n str)> {
         let (service, method) = name.split_once(':')?;
         let index = self.list.iter().position(|s| s.name == service)?;
