@@ -3,7 +3,7 @@ name = "kirin-pkg"
 version = "0.0.0"
 edition = "2024"
 description = "Kirin packages: derivations from Kirin values, a hash-addressed store, and the builder (on the development machine and on the OS)."
-license = "MIT OR Apache-2.0"
+license = "MPL-2.0"
 
 [dependencies]
 kirin = { path = "../lang" }

@@ -3,7 +3,7 @@ name = "kirin"
 version = "0.0.0"
 edition = "2024"
 description = "Kirin, the OS shell, configuration and scripting language: lexer, parser, evaluator. no_std + alloc."
-license = "MIT OR Apache-2.0"
+license = "MPL-2.0"
 
 [dependencies]
 types = { path = "../../types/core" }

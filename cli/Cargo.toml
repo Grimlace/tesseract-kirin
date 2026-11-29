@@ -3,7 +3,7 @@ name = "kirin-cli"
 version = "0.0.0"
 edition = "2024"
 description = "A host REPL for trying Kirin on Linux, over the host's files."
-license = "MIT OR Apache-2.0"
+license = "MPL-2.0"
 
 [[bin]]
 name = "kirin"
