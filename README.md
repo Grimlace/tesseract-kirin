@@ -1,18 +1,27 @@
-# kirin
+# tesseract-kirin
 
-Kirin, the OS's shell, configuration and scripting language
-(`../docs/design.md` §11).
+Kirin: [Tesseract](https://github.com/Grimlace/tesseract-meta)'s shell, configuration, scripting and package
+language ([design.md §11](https://github.com/Grimlace/tesseract-docs/blob/main/design.md)).
 
-```
-lang/   crate `kirin`: lexer, parser, evaluator, values. no_std + alloc,
-        so the same code runs in the OS shell and on the host.
-cli/    crate `kirin-cli`: a host REPL over your real files (binary `kirin`)
-```
+## Build and run
 
-Try it:
+This repo is one part of [Tesseract](https://github.com/Grimlace/tesseract-meta). It builds inside the whole
+system, whose repos sit side by side in one folder:
 
 ```sh
-cargo run -p kirin-cli            # REPL; Ctrl-D leaves
+mkdir os && cd os
+git clone https://github.com/Grimlace/tesseract-meta.git meta
+cd meta
+./fetch.sh              # clone the other repos next to it
+cargo xtask run --gui   # build everything and boot it in QEMU
+```
+
+What to install first is in the [main README](https://github.com/Grimlace/tesseract-meta#build-and-run).
+
+Kirin also runs on Linux. With the other repos fetched, from this folder:
+
+```sh
+cargo run -p kirin-cli            # a prompt; Ctrl-D leaves
 cargo run -p kirin-cli -- x.kirin # run a file
 ```
 
@@ -27,22 +36,34 @@ count = count + 1
 <<                                         # two levels up
 ```
 
-In the REPL, the host commands are `list`, `read`, `here`, `find:text`,
-`find:file` and `find:all`; the language's own built-ins are `where`,
-`sort-by`, `each`, `first`, `last`, `length`, `reverse` and `fail`. In the
-OS, commands come from services through the namespace.
 
-## Status (M4, step 1)
+## Features
 
-Done: declarations (`::`, `:=`, `: T =`, `: T :`), functions as constants,
-closures, records, lists, options and results, paths, enum cases, units,
-pipelines with row scopes, short forms from the fixed registry, navigation,
-type checks (including declared record types), errors with source
-positions, tables.
+- **Typed values and pipelines**: records, lists, options, results, paths,
+  units. Nothing parses another program's text.
+- **Services are commands**: each method of a service in view, typed from
+  its interface.
+- Functions, closures, imports, and short forms for interactive use.
+- **Packages**: built into a content-addressed store, with profiles,
+  generations and rollback, on Linux and on the OS.
 
-Not yet: `match`, `try`/`catch`, string interpolation, a date-time type
-(the REPL's `list` has `age` instead of `modified`), the formatter (which
-expands short forms on save), commands generated from WIT, the OS shell.
+Not yet: sandboxed builds, `match`, `try`/`catch`, a formatter. What's
+next is in [introspection.md](https://github.com/Grimlace/tesseract-docs/blob/main/introspection.md).
 
-`cargo test` runs the language tests; `cargo xtask unit` in `../meta` runs
+## Architecture
+
+```
+lang/      lexer, parser, evaluator, values; no_std, so the same code is the
+           OS's shell and the host's prompt
+pkg/       packages: fetching, building, the store, profiles
+builder/   the service that alone may change /store on the OS
+cli/       `kirin`, the command, on Linux and on the OS
+```
+
+`cargo test` runs the language's tests; `cargo xtask unit` in `meta` runs
 them with everything else.
+
+## License
+
+[MPL-2.0](LICENSE): changes to these files are shared under the same license;
+they may be combined with code under any other.
