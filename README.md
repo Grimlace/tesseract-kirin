@@ -1,7 +1,7 @@
 # tesseract-kirin
 
 Kirin: [Tesseract](https://github.com/Grimlace/tesseract-meta)'s shell, configuration, scripting and package
-language ([design.md §11](https://github.com/Grimlace/tesseract-docs/blob/main/design.md)).
+language ([design.md §11](docs/design.md)).
 
 ## Build and run
 
@@ -48,7 +48,7 @@ count = count + 1
   generations and rollback, on Linux and on the OS.
 
 Not yet: sandboxed builds, `match`, `try`/`catch`, a formatter. What's
-next is in [introspection.md](https://github.com/Grimlace/tesseract-docs/blob/main/introspection.md).
+next is in [introspection.md](https://github.com/Grimlace/tesseract-meta/blob/HEAD/docs/introspection.md).
 
 ## Architecture
 
@@ -67,3 +67,5 @@ them with everything else.
 
 [MPL-2.0](LICENSE): changes to these files are shared under the same license;
 they may be combined with code under any other.
+
+The docs in `docs/` are [CC BY 4.0](docs/LICENSE).
